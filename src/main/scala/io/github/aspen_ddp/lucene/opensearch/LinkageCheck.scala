@@ -14,5 +14,6 @@ object LinkageCheck:
       classOf[io.github.aspen_ddp.lucene.AspenLog],
       classOf[com.google.protobuf.Message],
       classOf[io.netty.channel.Channel],
+      classOf[com.github.luben.zstd.Zstd],
     )
     log.info("lucene-aspen-opensearch linkage check: " + classes.map(_.getName).mkString(", "))

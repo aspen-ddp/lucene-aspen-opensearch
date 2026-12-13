@@ -10,7 +10,9 @@ if [ $# -ne 1 ]; then
 fi
 here="$(cd "$(dirname "$0")/.." && pwd)"
 os="$(cd "$1" && pwd)"
-zip="$(ls -t "$here"/target/lucene-aspen-opensearch-*.zip | head -1)"
+version="$(sed -n 's/^ *version *:= *"\(.*\)",$/\1/p' "$here/build.sbt" | head -1)"
+zip="$here/target/lucene-aspen-opensearch-$version.zip"
+[ -f "$zip" ] || { echo "no $zip: run sbt pluginZip first" >&2; exit 2; }
 dist="$(ls -d "$os"/distribution/archives/linux-tar/build/install/opensearch-* 2>/dev/null | head -1 || true)"
 if [ -z "$dist" ]; then
   dist="$(ls -d "$os"/build/distribution/local/opensearch-* | head -1)"
@@ -36,11 +38,10 @@ pid=$!
 ok=0
 for _ in $(seq 1 120); do
   if ! kill -0 "$pid" 2>/dev/null; then break; fi
-  if curl -s "localhost:$port/_cluster/health" > /dev/null; then ok=1; break; fi
+  if curl -s "localhost:$port/_cluster/health" | grep -q "\"cluster_name\":\"check-plugin-loads\""; then ok=1; break; fi
   sleep 1
 done
 
-log="$home/logs/check-plugin-loads.log"
 fail=0
 if [ "$ok" -ne 1 ]; then echo "FAIL: node did not come up"; fail=1; fi
 cat "$home"/logs/*.log "$scratch/stdout.log" > "$scratch/all.log" 2>/dev/null || true
