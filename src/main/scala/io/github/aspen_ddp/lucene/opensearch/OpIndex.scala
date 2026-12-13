@@ -6,7 +6,8 @@ import org.opensearch.index.seqno.SequenceNumbers
 import scala.collection.mutable
 
 /** In-memory index of the retained log: the position, sequence number, primary term and size of every operation, in
-  * log order, and the trim markers. Not thread-safe: `AspenTranslogManager` guards it with its state lock
+  * log order, and the trim markers. An operation split across chunk records is at its first chunk's position, and its
+  * size is that of all its chunks. Not thread-safe: `AspenTranslogManager` guards it with its state lock
   */
 final class OpIndex:
   import OpIndex.*
@@ -21,9 +22,12 @@ final class OpIndex:
     */
   private val above = mutable.LinkedHashMap.empty[Long, Totals]
 
-  /** Records the operation at `p`, added `size` bytes long at `addedAt` (epoch milliseconds) */
-  def add(p: LogPosition, seqNo: Long, term: Long, size: Int, addedAt: Long = System.currentTimeMillis()): Unit =
-    ops.put(p, Entry(seqNo, term, size, addedAt))
+  /** Records the operation at `p` (to `last`, its last chunk's position, if it is split), added `size` bytes long at
+    * `addedAt` (epoch milliseconds)
+    */
+  def add(p: LogPosition, seqNo: Long, term: Long, size: Int, addedAt: Long = System.currentTimeMillis(),
+          last: LogPosition = null): Unit =
+    ops.put(p, Entry(seqNo, term, size, addedAt, if last == null then p else last))
     totalBytes += size
     max = math.max(max, seqNo)
     above.foreach: (from, totals) =>
@@ -66,6 +70,12 @@ final class OpIndex:
       if entry.getValue.seqNo > seqNo then found = Some(entry.getKey)
     found
 
+  /** `p`, or the first position of the operation whose chunks `p` falls inside of: a trim target that splits no op */
+  def outsideOps(p: LogPosition): LogPosition =
+    Option(ops.lowerEntry(p)) match
+      case Some(e) if Ordering[LogPosition].gteq(e.getValue.last, p) => e.getKey
+      case _ => p
+
   /** Forgets the operations and trim markers before `p`, the log having been trimmed there */
   def trimmedBefore(p: LogPosition): Unit =
     val gone = ops.headMap(p)
@@ -103,8 +113,8 @@ final class OpIndex:
     Winners(byPosition.map(_._1).toIndexedSeq, byPosition.map(_._2).sorted.toIndexedSeq, dropped)
 
 object OpIndex:
-  /** An operation of the log. `addedAt` is when this process added or loaded it */
-  final case class Entry(seqNo: Long, term: Long, size: Int, addedAt: Long)
+  /** An operation of the log, its last record at `last`. `addedAt` is when this process added or loaded it */
+  final case class Entry(seqNo: Long, term: Long, size: Int, addedAt: Long, last: LogPosition)
 
   /** A snapshot's operations: their positions in log order, their sequence numbers in order, and how many operations
     * in range lost to a duplicate or a trim marker

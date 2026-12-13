@@ -34,6 +34,15 @@ import scala.util.{Failure, Success, Try}
   * operations up to it go to the engine's persisted-sequence-number consumer, and a global-checkpoint record becomes
   * the last synced global checkpoint.
   *
+  * '''Oversized operations.''' InternalEngine adds an operation to the translog only after indexing it into Lucene, so
+  * refusing one would leave a gap in the sequence numbers that holds the checkpoints back. An operation whose record
+  * would exceed the log's `maxRecordBytes` is split into `ChunkRecord`s instead, enqueued under `state` so that they
+  * are contiguous, one `enqueue` call each: one call's records are one batch, so commit atomically, but one call holds
+  * at most `maxRecordBytes`. The chunks may therefore commit in separate batches, and a writer that breaks between them
+  * leaves a set cut short; `ChunkAssembler` drops it on reading. The operation is one operation everywhere: at its first
+  * chunk's position, as large as all its chunks, and processed as durable (its sequence number persisted) at its last.
+  * Trimming never cuts inside it (`OpIndex.outsideOps`).
+  *
   * '''Snapshots and trim markers.''' A snapshot (recovery, local history, `newChangesSnapshot`) takes its winning
   * positions from the `OpIndex` under `state`, then reads the log from the first of them, lazily and with no lock
   * held, yielding only those. While open it registers its first position, which trimming the log respects.
@@ -63,8 +72,7 @@ import scala.util.{Failure, Success, Try}
   *
   * '''Failure.''' A failed batch breaks the log, and a sync that times out is treated alike: the cause becomes the
   * tragic exception, thrown as is by the call that met it; every later call throws `AlreadyClosedException` with it as
-  * the cause, so the engine fails the shard. An operation larger than `maxRecordBytes` fails `IllegalArgumentException`
-  * before it joins a batch, and the log stays usable. A failed or timed-out trim breaks nothing: the log keeps the
+  * the cause, so the engine fails the shard. A failed or timed-out trim breaks nothing: the log keeps the
   * records, and the next trim tries again.
   *
   * @param readWindowBytes how many bytes of the most recently added operations are kept for `readOperation`
@@ -81,6 +89,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   private val config = context.engineConfig
   private val shardId = config.getShardId
   private val translogUUID = context.translogUUID
+  private val source = AspenTranslogProvider.source(shardId)
   private val listener: TranslogEventListener = context.translogEventListener
   private val waitLimit = directory.options.ioTimeout * 4
   private val log = new AspenLog(directory, AspenTranslogProvider.LogName, translogUUID, logOptions)
@@ -126,9 +135,8 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
 
   override def add(operation: Translog.Operation): Translog.Location =
     val bytes = TranslogRecords.encode(OpRecord(operation))
-    if bytes.length > logOptions.maxRecordBytes then
-      throw new IllegalArgumentException(s"Translog operation [$operation] of shard $shardId encodes to " +
-        s"${bytes.length} bytes, over the translog's limit of ${logOptions.maxRecordBytes} bytes")
+    val records = TranslogRecords.split(bytes, logOptions.maxRecordBytes)
+    val size = records.iterator.map(_.length).sum
     val term = config.getPrimaryTermSupplier.getAsLong
     if operation.primaryTerm > term then
       throw new IllegalArgumentException(
@@ -138,22 +146,29 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       ensureOpen()
       val position = state.synchronized:
         val index = loaded()
-        val (p, logged) = enqueue(bytes)
-        index.add(p, operation.seqNo, operation.primaryTerm, bytes.length)
+        val (p, last, logged) = enqueueAll(records)
+        index.add(p, operation.seqNo, operation.primaryTerm, size, last = last)
         remember(p, bytes)
-        pending.add(Pending(p, Some(operation.seqNo), None))
-        lastOp = Some(p)
-        lastWrite = new Translog.Location(p.segment, p.offset.toLong, Int.MaxValue)
-        lastEnqueued = afterDurable(p, logged)
+        pending.add(Pending(last, Some(operation.seqNo), None))
+        lastOp = Some(last)
+        lastWrite = new Translog.Location(last.segment, last.offset.toLong, Int.MaxValue)
+        lastEnqueued = afterDurable(last, logged)
         p
-      TranslogRecords.location(position, bytes.length)
+      TranslogRecords.location(position, size)
     finally held.close()
 
-  /** Under `state`: joins `bytes` to the log's next batch. A failure other than the size check, made before, breaks */
+  /** Under `state`: joins `bytes` to the log's batches. Any failure breaks: the records are within the size limit */
   private def enqueue(bytes: Array[Byte]): (LogPosition, Future[Unit]) =
+    val (p, _, logged) = enqueueAll(Seq(bytes))
+    (p, logged)
+
+  /** Under `state`: enqueues `records`, contiguous, one call each; gives the first and last positions and the last
+    * one's durable future, which, as batches commit in order, completes once all of them are durable
+    */
+  private def enqueueAll(records: Seq[Array[Byte]]): (LogPosition, LogPosition, Future[Unit]) =
     try
-      val (positions, logged) = log.enqueue(Seq(bytes))
-      (positions.head, logged)
+      val enqueued = records.map(r => log.enqueue(Seq(r)))
+      (enqueued.head._1.head, enqueued.last._1.head, enqueued.last._2)
     catch case NonFatal(e) => throw broken(e)
 
   /** Under `state`: keeps `bytes` in the read window, dropping the oldest records past `readWindowBytes` */
@@ -305,10 +320,19 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       // A record not yet durable is not readable. Waiting past the limit breaks the translog, as a sync does: the
       // batch holding it has outlasted the log's own failure detection, so the log is as good as broken
       await(durable, s"waiting for translog location $p")
-      Option.when(Ordering[LogPosition].gteq(p, log.start))(log.readAt(p))
+      Option.when(Ordering[LogPosition].gteq(p, log.start))(readWhole(p))
     bytes.map(TranslogRecords.decode) match
       case Some(OpRecord(op)) => op
       case _ => null
+
+  /** The record at `p`, its chunks put together */
+  private def readWhole(p: LogPosition): Array[Byte] =
+    val cursor = log.read(p)
+    try
+      val assembler = ChunkAssembler(source)
+      cursor.flatMap((q, bytes) => assembler.offer(q, bytes)).nextOption().filter(_.first == p).map(_.bytes)
+        .getOrElse(throw new IOException(s"No whole record at position $p of the translog of $shardId"))
+    finally cursor.close()
 
   override def getTranslogLastWriteLocation: Translog.Location =
     ensureOpen()
@@ -477,6 +501,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
     */
   private final class Snapshot(winners: OpIndex.Winners, durable: Future[Unit]) extends Translog.Snapshot:
     private var cursor: LogCursor = null
+    private val assembler = ChunkAssembler(source)
     private var nextIndex = 0
     private val closedOnce = new AtomicBoolean(false)
 
@@ -497,12 +522,13 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
           if !cursor.hasNext then
             throw new IOException(s"The translog of $shardId ended before position $wanted")
           val (p, bytes) = cursor.next()
-          if p == wanted then
-            TranslogRecords.decode(bytes) match
-              case OpRecord(op) => found = op
-              case other => throw new IOException(s"Expected an operation at $p of the translog of $shardId: $other")
-          else if Ordering[LogPosition].gt(p, wanted) then
-            throw new IOException(s"Position $wanted of the translog of $shardId is gone")
+          assembler.offer(p, bytes).foreach: whole =>
+            if whole.first == wanted then
+              whole.record match
+                case OpRecord(op) => found = op
+                case other => throw new IOException(s"Expected an operation at $p of the translog of $shardId: $other")
+            else if Ordering[LogPosition].gt(whole.first, wanted) then
+              throw new IOException(s"Position $wanted of the translog of $shardId is gone")
         nextIndex += 1
         if nextIndex == winners.positions.size then closeCursor()
         found
@@ -554,7 +580,8 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   private def planTrim(keepAbove: Long): Option[Trim] =
     val index = loaded()
     val end = log.end
-    val wanted = index.firstPositionAbove(keepAbove).fold(end)(Ordering[LogPosition].min(_, end))
+    // The end may fall between the batches of an operation's chunks
+    val wanted = index.outsideOps(index.firstPositionAbove(keepAbove).fold(end)(Ordering[LogPosition].min(_, end)))
     val oldestSnapshot = openSnapshots.valuesIterator.minOption
     val heldBack = oldestSnapshot.exists(Ordering[LogPosition].lt(_, wanted))
     val target = if heldBack then oldestSnapshot.get else wanted
@@ -592,22 +619,26 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   // --- state
 
   /** Under `state`: the `OpIndex`, loaded by scanning the retained log on first use. The scan also finds the newest
-    * global-checkpoint record, newer than the one read at construction if a fenced writer appended one in between
+    * global-checkpoint record, newer than the one read at construction if a fenced writer appended one in between. A
+    * chunk set cut short by a broken writer is dropped (`ChunkAssembler`)
     */
   private def loaded(): OpIndex =
     if opIndex == null then
       val index = new OpIndex
       val start = log.start
       val cursor = log.read(start)
+      val assembler = ChunkAssembler(source)
       try
         cursor.foreach: (p, bytes) =>
-          TranslogRecords.decode(bytes) match
-            case OpRecord(op) => index.add(p, op.seqNo, op.primaryTerm, bytes.length)
-            case trim: TrimRecord => index.addTrim(trim, p)
-            case GlobalCheckpointRecord(gcp, _) =>
-              if syncedThrough.forall(Ordering[LogPosition].lt(_, p)) then
-                syncedThrough = Some(p)
-                lastSyncedGlobalCheckpoint = gcp
+          assembler.offer(p, bytes).foreach: whole =>
+            whole.record match
+              case OpRecord(op) => index.add(whole.first, op.seqNo, op.primaryTerm, whole.size, last = whole.last)
+              case trim: TrimRecord => index.addTrim(trim, p)
+              case GlobalCheckpointRecord(gcp, _) =>
+                if syncedThrough.forall(Ordering[LogPosition].lt(_, p)) then
+                  syncedThrough = Some(p)
+                  lastSyncedGlobalCheckpoint = gcp
+              case _: ChunkRecord => () // never whole: `ChunkAssembler` checks that a set holds an operation
           durableThrough = Some(maxOf(durableThrough, p))
       finally cursor.close()
       val end = log.end

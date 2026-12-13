@@ -39,6 +39,31 @@ class TranslogRecordsSuite extends AnyFunSuite:
     val r2 = GlobalCheckpointRecord(123456789L, 9L)
     assert(roundTrip(r2) == r2)
 
+  test("a chunk record round-trips, and an op's chunks put together are its op record"):
+    roundTrip(ChunkRecord(2, 5, Array[Byte](1, 2, 3))) match
+      case ChunkRecord(index, count, bytes) =>
+        assert(index == 2 && count == 5 && bytes.toSeq == Seq[Byte](1, 2, 3))
+      case other => fail(s"unexpected $other")
+    val op = Translog.Index("doc-big", 5L, 2L, ("x" * 20000).getBytes("UTF-8"))
+    val whole = TranslogRecords.encode(OpRecord(op))
+    val chunks = TranslogRecords.split(whole, 4096)
+    assert(chunks.size > 4 && chunks.forall(_.length <= 4096))
+    val decoded = chunks.map(TranslogRecords.decode).collect { case c: ChunkRecord => c }
+    assert(decoded.map(_.index) == chunks.indices && decoded.forall(_.count == chunks.size))
+    assert(decoded.flatMap(_.bytes).toArray.sameElements(whole))
+    assert(TranslogRecords.split(whole, whole.length) == Seq(whole))
+
+  test("a chunk record with its index or count out of range fails with IOException"):
+    for (index, count) <- Seq((0, 1), (3, 3), (-1, 3), (5, 2)) do
+      val out = org.opensearch.common.io.stream.BytesStreamOutput()
+      out.writeByte(TranslogRecords.FormatVersion)
+      out.writeByte(4)
+      out.writeVInt(index)
+      out.writeVInt(count)
+      out.writeByteArray(Array[Byte](1))
+      val bytes = org.opensearch.core.common.bytes.BytesReference.toBytes(out.bytes())
+      assertThrows[IOException](TranslogRecords.decode(bytes))
+
   test("an unknown version fails with IOException"):
     val bytes = TranslogRecords.encode(GlobalCheckpointRecord(1L, 1L))
     bytes(0) = 9

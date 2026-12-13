@@ -89,8 +89,22 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     the trim markers) is loaded by one scan, on the first call that needs them, once the engine's `IndexWriter` holds
     `write.lock`. The initial last synced global checkpoint comes from the read-only view, so the deletion policy's
     calls while the writer opens never bind the log.
-  - *Adding.* `add` encodes the op, refuses one over `maxRecordBytes` with `IllegalArgumentException` before it joins
-    a batch (the log stays usable), and joins the next batch with `AspenLog.enqueue`, returning its location at once.
+  - *Adding.* `add` encodes the op and joins the next batch with `AspenLog.enqueue`, returning its location at once.
+  - *Oversized operations.* An op is never refused for its size: `InternalEngine` adds it to the translog only after
+    giving it a sequence number and writing it to Lucene, so a refusal would leave a sequence-number gap that holds
+    the local and global checkpoints back, and no plugin hook can refuse a document before Lucene sees it. An op whose
+    record would exceed `maxRecordBytes` (16 MiB by default) is split into chunk records (type byte 4: index, count,
+    bytes; the chunks' bytes concatenated are the op's ordinary record), each at most `maxRecordBytes`. They are
+    enqueued under the manager's state lock, so nothing lands between them, one `enqueue` call each: one call's
+    records commit atomically, in one batch, but one call may hold at most `maxRecordBytes`, so the chunks can commit
+    in separate batches. The op counts as one everywhere (stats, `OpIndex`, snapshots): its location is its first
+    chunk's position, its size that of all its chunks, and its sequence number is persisted, and a sync covering it
+    returns, only once its last chunk is durable. Reads, snapshots and the scan that loads `OpIndex` put the chunks
+    back together (`ChunkAssembler`). A writer that breaks between the batches of one op leaves a set cut short, at
+    the end of its records: its op was never synced nor persisted, and reading drops it, whether the log ends there
+    or a later writer appended after it. Any other chunk out of place is `TranslogCorruptedException`. Trimming never
+    cuts inside a set (the log's end can fall between its batches; the target moves back to the op's first chunk),
+    and the provider's tail walk skips chunk records, including a segment whose first record is a chunk in mid-set.
   - *Syncing.* A sync enqueues a global-checkpoint record (the engine's global checkpoint and primary term) after the
     ops it covers and waits until it is durable: batches commit in order, so the ops are too. When a record becomes
     durable, the sequence numbers of the ops up to it are passed, in log order, to the engine's
@@ -108,7 +122,7 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     consumer throwing) is tragic too, as those records would never be reported. A read that times out waiting for an
     op to become durable is tragic as well, for the same reason as a sync.
   - *Reads.* `readOperation` reads from a window of the most recently added records (by bytes), else from the log
-    with `readAt`, waiting first if the op is not yet durable; a position before the start or a non-op record is
+    from its position (putting a chunked op back together), waiting first if the op is not yet durable; a position before the start or a non-op record is
     `null`.
   - *Snapshots.* `recoverFromTranslog`, `restoreLocalHistoryFromTranslog` and `newChangesSnapshot` share one snapshot.
     Under the state lock it takes from `OpIndex` the winning op of each sequence number in range, as `Translog`'s
@@ -202,10 +216,10 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
   (`index.translog.flush_threshold_size`, 512 MiB by default).
 - **Failover waits for the lease** until `Todo.txt` item 4 lands: a crashed primary's `write.lock` can be taken only
   once its lease expires (30 s by default).
-- **Oversized operations are refused.** An operation larger than `AspenLog`'s record limit (16 MiB by default) fails
-  rather than being split across transactions. `InternalEngine` adds to the translog after giving the operation a
-  sequence number and writing it to Lucene, so a refused operation leaves a gap that holds the shard's local checkpoint
-  back until the shard recovers. Refusing such documents before they are indexed is still to be designed.
+- **Oversized operations are chunked, not atomic.** An operation larger than `AspenLog`'s record limit (16 MiB by
+  default) is split across several records, which may commit in separate Aspen transactions; a writer that breaks
+  between them leaves an incomplete set that reads ignore (see the manager's *Oversized operations*). Refusing it
+  instead would leave a sequence-number gap, as `InternalEngine` indexes into Lucene before adding to the translog.
 
 ## Open work
 

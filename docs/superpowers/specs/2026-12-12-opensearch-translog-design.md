@@ -102,7 +102,10 @@ reference checkout.
 - A batch that fails, or whose outcome stays unknown, breaks the log: every later call fails with the same cause,
   and OpenSearch fails the shard (a tragic event) and reallocates it. `WriterFenced` breaks it too.
 - A record (and the records of one call together) is at most `LogOptions.maxRecordBytes` (16 MiB by default, 24 MiB
-  at most): a larger operation fails `IllegalArgumentException`.
+  at most). A larger operation is not refused, since `InternalEngine` adds to the translog after indexing into Lucene
+  and a refusal would leave a sequence-number gap that stalls the checkpoints: it is split across chunk records,
+  enqueued contiguously and put back together on reading (revised 2026-12-13; see docs/Design.md, "Oversized
+  operations").
 
 ### `AspenEngine` and `AspenEnginePlugin`
 

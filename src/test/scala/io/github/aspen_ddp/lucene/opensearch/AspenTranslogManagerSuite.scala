@@ -82,14 +82,6 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
       res <- check(AspenTranslogProvider(readWindowBytes = 0), "aspen")
     yield res
 
-  atest("an operation over maxRecordBytes fails alone and the log stays usable"):
-    onEngine(provider = AspenTranslogProvider(LogOptions(maxRecordBytes = 64 * 1024))): (fixture, engine) =>
-      val big = s"""{"f":"${"x" * (100 * 1024)}"}"""
-      assertThrows[IllegalArgumentException](fixture.index(engine, "big", big))
-      engine.translogManager().getTragicExceptionIfClosed shouldBe null
-      val small = fixture.index(engine, "small")
-      engine.translogManager().readOperation(small.getTranslogLocation).seqNo shouldBe small.getSeqNo
-
   atest("stats count total and uncommitted ops"):
     onEngine(): (fixture, engine) =>
       (0 until 5).foreach(i => fixture.index(engine, s"doc-$i"))
