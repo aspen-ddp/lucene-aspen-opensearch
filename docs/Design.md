@@ -189,13 +189,14 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     manager's fields, never held across a call into OpenSearch. They are taken in that order. `add` holds the
     engine's read lock, as `Translog.add` does.
 - The log is fenced by the shard's `write.lock`, which the engine's `IndexWriter` holds; a primary that was taken over
-  can append nothing, and its successor replays every operation it acknowledged. `AspenEngineCrashSuite` checks this
-  on two directories over one index: an engine indexing from 8 threads, flushed once, stops renewing its lease
-  without closing; once the lease expires an engine on the other directory recovers every acknowledged operation
-  (with `Durability.ASYNC`, every one synced), its persisted local checkpoint at the max sequence number and the old
-  engine's last synced global checkpoint. The old engine's next append fails `WriterFenced`, which becomes its
-  translog's tragic exception, reaches the event listener and fails the engine, so it cannot flush; the new engine
-  sees none of it.
+  can append nothing, and its successor replays every operation it acknowledged. `AspenEngineCrashSuite` checks this on
+  two directories over one index: an engine indexing from 8 threads, flushed once, stops renewing its lease without
+  closing; once the lease expires an engine on the other directory recovers every acknowledged operation (with
+  `Durability.ASYNC`, every one synced), its persisted local checkpoint at the max sequence number and the old engine's
+  last synced global checkpoint. With `Durability.REQUEST` no sync follows the indexing and each batch lingers past the
+  takeover, so an op acknowledged before it was durable would be fenced and missing. The old engine's next append fails
+  `WriterFenced`, which becomes its translog's tragic exception, reaches the event listener and fails the engine, so it
+  cannot flush; the new engine sees none of it.
 - No work-arounds: no reflection and no local translog files, through the fork's translog provider.
 
 ## The store plugin (planned)

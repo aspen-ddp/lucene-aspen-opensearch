@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, LogOptions, WriterFenced}
 import org.apache.lucene.index.Term
 import org.scalatest.Assertion
 import org.apache.lucene.search.TermQuery
@@ -36,12 +36,13 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
   /** The old engine's side of a takeover */
   private final case class Old(fixture: EngineFixture, engine: InternalEngine, listener: FailureRecorder)
 
-  /** Opens a bootstrapped shard's engine on `a` and runs `before` on it, crashes it (stops `a`'s lease renewal without
-    * closing anything), waits out the lease, opens an engine on `b` with the old engine's last synced global checkpoint
-    * as its global checkpoint (as `IndexShard` loads it before opening the engine), and runs `after` on both. Checks no
-    * local translog file was written, then closes everything
+  /** Opens a bootstrapped shard's engine on `a` with `provider` and runs `before` on it, crashes it (stops `a`'s lease
+    * renewal without closing anything), opens an engine on `b` with the old engine's last synced global checkpoint as
+    * its global checkpoint (as `IndexShard` loads it before opening the engine) once the lease expires, and runs
+    * `after` on both. Checks no local translog file was written, then closes everything
     */
-  private def withTakeover[T](durability: Translog.Durability)(before: (EngineFixture, InternalEngine) => T)
+  private def withTakeover[T](durability: Translog.Durability, provider: AspenTranslogProvider = AspenTranslogProvider())
+                             (before: (EngineFixture, InternalEngine) => T)
                              (after: (T, Old, EngineFixture, InternalEngine) => Unit): Future[Assertion] =
     for
       index <- newIndex()
@@ -49,7 +50,7 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
         val pool = new TestThreadPool("aspen-engine-crash")
         val a = open(index)
         val b = open(index)
-        val oldFixture = EngineFixture(a, pool, durability)
+        val oldFixture = EngineFixture(a, pool, durability, provider)
         val newFixture = EngineFixture(b, pool, durability)
         try
           oldFixture.bootstrap()
@@ -58,7 +59,6 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
           try
             val result = before(oldFixture, oldEngine)
             a.stopLeaseRenewal()
-            Thread.sleep(2000)
             val uuid = oldEngine.translogManager().getTranslogUUID
             newFixture.globalCheckpoint.set(
               newFixture.provider.readLastSyncedGlobalCheckpoint(newFixture.shard.context, uuid))
@@ -77,8 +77,8 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
           Try(b.close())
     yield succeed
 
-  /** Opens an engine on `fixture`'s shard, retrying for a few seconds while the crashed writer's lease still holds
-    * `write.lock`: the lease's expiry is checked against Aspen's clock, not the test's
+  /** Opens an engine on `fixture`'s shard, retrying while the crashed writer's lease still holds `write.lock`, so the
+    * takeover happens as soon as the lease expires (checked against Aspen's clock, not the test's)
     */
   private def openOnceLeaseExpires(fixture: EngineFixture): InternalEngine =
     val deadline = System.nanoTime() + 10.seconds.toNanos
@@ -87,7 +87,7 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
       catch
         case e: Exception if causes(e).exists(_.isInstanceOf[LockObtainFailedException]) &&
           System.nanoTime() < deadline =>
-          Thread.sleep(200)
+          Thread.sleep(50)
           attempt()
     attempt()
 
@@ -97,10 +97,13 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
     else e +: (causes(e.getCause) ++ e.getSuppressed.toSeq.flatMap(causes))
 
   /** Indexes `count` documents `doc-<from>` onwards from 8 threads, flushing once before `doc-<flushAt>` with the
-    * global checkpoint at the persisted local checkpoint. Gives the ids acknowledged, and fails if any thread failed
+    * global checkpoint raised to the persisted local checkpoint, and raising the global checkpoint to `checkpointAt`'s
+    * value before its document. The global checkpoint only rises, as a primary's does. Gives the ids acknowledged, and
+    * fails if any thread failed
     */
   private def indexConcurrently(fixture: EngineFixture, engine: InternalEngine, from: Int, count: Int,
-                                flushAt: Option[Int]): Seq[String] =
+                                flushAt: Option[Int], checkpointAt: Option[(Int, Long)] = None): Seq[String] =
+    def raise(gcp: Long): Unit = fixture.globalCheckpoint.accumulateAndGet(gcp, math.max): Unit
     val next = AtomicInteger(from)
     val acked = new ConcurrentLinkedQueue[String]()
     val errors = new ConcurrentLinkedQueue[Throwable]()
@@ -110,8 +113,9 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
           var n = next.getAndIncrement()
           while n < from + count do
             if flushAt.contains(n) then
-              fixture.globalCheckpoint.set(engine.getPersistedLocalCheckpoint)
+              raise(engine.getPersistedLocalCheckpoint)
               engine.flush(true, true)
+            checkpointAt.filter(_._1 == n).foreach((_, gcp) => raise(gcp))
             fixture.index(engine, s"doc-$n")
             acked.add(s"doc-$n")
             n = next.getAndIncrement()
@@ -131,18 +135,21 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
   private def maxSeqNo(engine: InternalEngine): Long = engine.getSeqNoStats(-1).getMaxSeqNo
 
   atest("every acknowledged operation survives a crash without a flush"):
-    withTakeover(Translog.Durability.REQUEST) { (fixture, engine) =>
-      val acked = indexConcurrently(fixture, engine, 0, 200, flushAt = Some(100))
-      // Below the max seqNo: when the other threads race past 180 before the flush commits, that commit is unsafe,
-      // the new engine trims back to the initial one and replays everything; otherwise it replays from the flush's
-      fixture.globalCheckpoint.set(180)
-      engine.translogManager().syncTranslog()
+    // Each batch lingers 3 s before it commits, longer than the takeover takes once the engine stops renewing its
+    // lease (1.5 s): an op acknowledged before it is durable would still be in a lingering batch at the crash, fenced
+    // when that batch commits, and missing on the new engine. No sync follows the indexing; only each ack's own
+    val provider = AspenTranslogProvider(LogOptions(linger = 3.seconds))
+    withTakeover(Translog.Durability.REQUEST, provider) { (fixture, engine) =>
+      // 180 is below the max seqNo: when the other threads race past it before the flush commits, that commit is
+      // unsafe, the new engine trims back to the initial one and replays everything; otherwise it replays from the
+      // flush's. Every sync covering an op from doc-190 on is enqueued after it, so carries it
+      val acked = indexConcurrently(fixture, engine, 0, 200, flushAt = Some(100), checkpointAt = Some((190, 180L)))
       (acked, engine.translogManager().getLastSyncedGlobalCheckpoint)
     } { (result, old, fixture, engine) =>
       val (acked, lastSynced) = result
       acked.size shouldBe 200
-      lastSynced shouldBe 180
       acked.filterNot(found(engine, _)) shouldBe empty
+      lastSynced shouldBe 180
       maxSeqNo(engine) shouldBe 199
       engine.getPersistedLocalCheckpoint shouldBe maxSeqNo(engine)
       engine.translogManager().getLastSyncedGlobalCheckpoint shouldBe lastSynced
