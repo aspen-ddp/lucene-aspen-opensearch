@@ -23,8 +23,8 @@ lazy val root = (project in file(".")).
       "io.github.aspen-ddp" %% "aspen"      % aspenVersion % "test->test",
       "org.opensearch"      %  "opensearch" % openSearchVersion % Provided,
       "org.opensearch.test" %  "framework"  % openSearchVersion % Test,
-      // OpenSearch's engine logs through log4j-core (OpenSearch's version); src/test/resources/log4j2-test.xml keeps
-      // test output to warnings
+      // OpenSearch's engine logs through log4j-core (OpenSearch's version);
+      // src/test/resources/log4j2-test.properties keeps test output to warnings
       "org.apache.logging.log4j" % "log4j-core" % "2.25.5" % Test,
       "org.scalatest"       %% "scalatest"  % "3.2.18" % Test,
     ),

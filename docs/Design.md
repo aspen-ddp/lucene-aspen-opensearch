@@ -82,7 +82,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   own, and trims by OpenSearch's deletion policy (`AspenLog.trimBefore`). `Translog.Location` is the log position
   (generation = segment, location = offset); rolling a generation does nothing. Both durability modes keep OpenSearch's
   semantics.
-- **Implemented in `AspenTranslogManager`:** adding, syncing, persisted sequence numbers, reads by location, stats.
+- **Implemented in `AspenTranslogManager`:** adding, syncing, persisted sequence numbers, reads by location, stats,
+  recovery, snapshots and trim markers.
   - *Binding.* The `AspenLog` is created with the manager, which touches nothing in Aspen; the log binds, and an
     in-memory index of its retained operations (`OpIndex`: position, sequence number, term and size of each op, and
     the trim markers) is loaded by one scan, on the first call that needs them, once the engine's `IndexWriter` holds
@@ -103,10 +104,28 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   - *Failure.* A failed batch breaks the log; a sync that times out is treated alike. The cause becomes the tragic
     exception (`getTragicExceptionIfClosed`), thrown as is by the call that met it, and every later call throws
     `AlreadyClosedException` with it as the cause, so the engine fails the shard. A failed sync is also reported to
-    the engine's translog event listener.
+    the engine's translog event listener. A failure while reporting durable records (the persisted-sequence-number
+    consumer throwing) is tragic too, as those records would never be reported. A read that times out waiting for an
+    op to become durable is tragic as well, for the same reason as a sync.
   - *Reads.* `readOperation` reads from a window of the most recently added records (by bytes), else from the log
     with `readAt`, waiting first if the op is not yet durable; a position before the start or a non-op record is
     `null`.
+  - *Snapshots.* `recoverFromTranslog`, `restoreLocalHistoryFromTranslog` and `newChangesSnapshot` share one snapshot.
+    Under the state lock it takes from `OpIndex` the winning op of each sequence number in range, as `Translog`'s
+    snapshots resolve them: ops a trim marker covers are dropped, then the op of the highest primary term wins, and
+    on a tie the later one in the log. It then reads the log lazily from the first winner, with no lock held, once
+    the last winner is durable, yielding only winners in log order. `totalOperations` is the number of winners and
+    `skippedOperations` the ops in range that lost. With `requiredFullRange`, a missing sequence number fails
+    `MissingHistoryOperationsException` (an `IllegalStateException`) naming the first one, when the snapshot is
+    created rather than at its end as in `Translog`. While open, a snapshot registers its first position with the
+    manager, for retention to respect; `close` deregisters it. Recovery keeps `InternalTranslogManager`'s
+    pending-recovery flag, failure handling and `onAfterTranslogRecovery`; `ensureCanFlush` throws while recovery is
+    pending, and `skipTranslogRecovery` clears it.
+  - *Trim markers.* `trimOperationsFromTranslog(belowTerm, aboveSeqNo)` refuses a term above the current one, as
+    `Translog.trimOperations` does, then appends a `TrimRecord` and waits until it is durable. The marker drops ops of
+    a term below `belowTerm` and a sequence number above `aboveSeqNo` positioned before its `appliesBefore`. A
+    record's own position is known only once it is enqueued, so `appliesBefore` is the position just after the last
+    op added (after a load, the log's end): every op before the marker sorts before it, and every op after does not.
   - *Stats.* Exact, from `OpIndex`: total ops and bytes, and uncommitted ones, those with a sequence number above the
     deletion policy's safe-commit local checkpoint. The earliest age is that of the oldest retained op, counted from
     when this manager added or loaded it. `shouldPeriodicallyFlush` follows `InternalTranslogManager`: the bytes above
@@ -116,9 +135,9 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     records' processing, and the persisted-sequence-number consumer is called under it; a state lock guards the
     manager's fields, never held across a call into OpenSearch. They are taken in that order. `add` holds the
     engine's read lock, as `Translog.add` does.
-- **Planned in `AspenTranslogManager`:** replaying (`recoverFromTranslog` handles only a log with nothing to replay;
-  `restoreLocalHistoryFromTranslog`), snapshots and trim markers (`trimOperationsFromTranslog`); then retention
-  (`trimUnreferencedReaders`, `trimUnreferencedTranslogFiles`, `setMinSeqNoToKeep`). These are Tasks 10 and 11 of
+- **Planned in `AspenTranslogManager`:** retention (`trimUnreferencedReaders`, `trimUnreferencedTranslogFiles`,
+  `setMinSeqNoToKeep`), never trimming past an open snapshot's first position, and re-appending trim markers and the
+  newest global-checkpoint record before trimming past them. This is Task 11 of
   `docs/superpowers/plans/2026-12-13-translog-provider.md`. Until then the log keeps every operation.
 - The log is fenced by the shard's `write.lock`, which the engine's `IndexWriter` holds; a primary that was taken over
   can append nothing, and its successor replays every operation it acknowledged.

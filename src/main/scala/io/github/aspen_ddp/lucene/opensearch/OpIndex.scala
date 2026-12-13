@@ -60,9 +60,38 @@ final class OpIndex:
   /** When the oldest retained operation was added (epoch milliseconds), if any */
   def oldestAddedAt: Option[Long] = Option(ops.firstEntry()).map(_.getValue.addedAt)
 
+  /** The operations a snapshot of sequence numbers `from` to `to` (inclusive) yields, as `Translog`'s snapshots resolve
+    * them: an operation a trim marker covers is dropped, then of the operations of one sequence number the one of the
+    * highest primary term wins, and of those the later in the log
+    */
+  def winners(from: Long, to: Long): Winners =
+    val best = mutable.HashMap.empty[Long, (LogPosition, Long)]
+    var dropped = 0
+    ops.forEach: (p, e) =>
+      if e.seqNo >= from && e.seqNo <= to then
+        if trims.exists((t, _) => covers(t, p, e)) then
+          dropped += 1
+        else
+          best.get(e.seqNo) match
+            case Some((_, term)) if term > e.term => dropped += 1
+            case previous =>
+              if previous.isDefined then dropped += 1
+              best.put(e.seqNo, (p, e.term))
+    val byPosition = best.iterator.map((seqNo, pt) => (pt._1, seqNo)).toArray.sortBy(_._1)
+    Winners(byPosition.map(_._1).toIndexedSeq, byPosition.map(_._2).sorted.toIndexedSeq, dropped)
+
 object OpIndex:
   /** An operation of the log. `addedAt` is when this process added or loaded it */
   final case class Entry(seqNo: Long, term: Long, size: Int, addedAt: Long)
+
+  /** A snapshot's operations: their positions in log order, their sequence numbers in order, and how many operations
+    * in range lost to a duplicate or a trim marker
+    */
+  final case class Winners(positions: IndexedSeq[LogPosition], seqNos: IndexedSeq[Long], dropped: Int)
+
+  /** A trim marker drops an operation of an older term than `belowTerm`, above `aboveSeqNo`, before the marker */
+  private def covers(t: TrimRecord, p: LogPosition, e: Entry): Boolean =
+    e.term < t.belowTerm && e.seqNo > t.aboveSeqNo && Ordering[LogPosition].lt(p, t.appliesBefore)
 
   private final case class Totals(var count: Int, var bytes: Long)
 

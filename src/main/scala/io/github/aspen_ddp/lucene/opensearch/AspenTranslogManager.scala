@@ -1,16 +1,18 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenLog, LogOptions, LogPosition}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenLog, LogCursor, LogOptions, LogPosition}
 import org.apache.lucene.store.AlreadyClosedException
 import org.opensearch.common.lease.Releasable
-import org.opensearch.index.translog.{Translog, TranslogDeletionPolicy, TranslogManager, TranslogManagerContext,
-  TranslogRecoveryRunner, TranslogStats}
+import org.opensearch.index.engine.MissingHistoryOperationsException
+import org.opensearch.index.translog.{Translog, TranslogDeletionPolicy, TranslogException, TranslogManager,
+  TranslogManagerContext, TranslogRecoveryRunner, TranslogStats}
 import org.opensearch.index.translog.listener.TranslogEventListener
 
 import java.io.IOException
 import java.util.concurrent.{Semaphore, TimeoutException}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.stream.Stream
+import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
@@ -31,6 +33,12 @@ import scala.util.{Failure, Success, Try}
   * commit in order, so every earlier record is durable too. When a record becomes durable, the sequence numbers of the
   * operations up to it go to the engine's persisted-sequence-number consumer, and a global-checkpoint record becomes
   * the last synced global checkpoint.
+  *
+  * '''Snapshots and trim markers.''' A snapshot (recovery, local history, `newChangesSnapshot`) takes its winning
+  * positions from the `OpIndex` under `state`, then reads the log from the first of them, lazily and with no lock
+  * held, yielding only those. While open it registers its first position, which trimming the log respects.
+  * `trimOperationsFromTranslog` appends a `TrimRecord` whose `appliesBefore` sorts after every record before it and
+  * not after the marker itself, and waits for it.
   *
   * '''Locks.''' Three, always taken in this order:
   *  - `syncGate`, a fair semaphore: each sync holds one permit while it runs; `drainSync` takes them all.
@@ -97,6 +105,8 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   /** Completes once the last record enqueued is processed as durable */
   private var lastEnqueued: Future[Unit] = Future.unit
   private var minSeqNoToKeep = Long.MinValue
+  /** The first position of each open snapshot */
+  private val openSnapshots = mutable.HashMap.empty[Snapshot, LogPosition]
 
   // --- adding
 
@@ -117,7 +127,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
         val (p, logged) = enqueue(bytes)
         index.add(p, operation.seqNo, operation.primaryTerm, bytes.length)
         remember(p, bytes)
-        pending.add(Pending(p, operation.seqNo, None))
+        pending.add(Pending(p, Some(operation.seqNo), None))
         lastOp = Some(p)
         lastWrite = new Translog.Location(p.segment, p.offset.toLong, Int.MaxValue)
         lastEnqueued = afterDurable(p, logged)
@@ -140,10 +150,15 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       while windowBytes > readWindowBytes do
         windowBytes -= window.pollFirstEntry().getValue.length
 
-  /** Completes once the record at `p` is durable and processed; a failure breaks the log */
+  /** Completes once the record at `p` is durable and processed. A failure breaks the translog, whether of the batch
+    * or of the processing: records drained and not reported would leave the persisted checkpoint behind for good
+    */
   private def afterDurable(p: LogPosition, logged: Future[Unit]): Future[Unit] =
     logged.transform:
-      case Success(_) => Try(processDurable(p))
+      case Success(_) =>
+        Try(processDurable(p)) match
+          case Failure(e) => Failure(broken(e))
+          case done => done
       case Failure(e) => Failure(broken(e))
 
   /** The log commits in order, so every record up to `p` is durable: reports them, in order */
@@ -154,9 +169,8 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
         out += pending.pollFirst()
       out.result()
     durable.foreach: record =>
-      record.globalCheckpoint match
-        case Some(gcp) => lastSyncedGlobalCheckpoint = gcp
-        case None => context.persistedSequenceNumberConsumer.accept(record.seqNo)
+      record.globalCheckpoint.foreach(gcp => lastSyncedGlobalCheckpoint = gcp)
+      record.seqNo.foreach(seqNo => context.persistedSequenceNumberConsumer.accept(seqNo))
     state.synchronized:
       durableThrough = Some(maxOf(durableThrough, p))
       durable.filter(_.globalCheckpoint.isDefined).lastOption.foreach: r =>
@@ -174,6 +188,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       ensureOpen()
       syncing("translog sync failed"):
         val waitFor = state.synchronized:
+          loaded()
           if syncedThrough.exists(s => Ordering[LogPosition].gt(s, p)) then
             None
           else
@@ -189,6 +204,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
     syncing("translog sync failed"):
       val gcp = config.getGlobalCheckpointSupplier.getAsLong
       val waitFor = state.synchronized:
+        loaded()
         if !unsyncedLocked(gcp) then
           None
         else
@@ -217,7 +233,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   private def enqueueSync(gcp: Long): Future[Unit] =
     val term = config.getPrimaryTermSupplier.getAsLong
     val (p, logged) = enqueue(TranslogRecords.encode(GlobalCheckpointRecord(gcp, term)))
-    pending.add(Pending(p, NoSeqNo, Some(gcp)))
+    pending.add(Pending(p, None, Some(gcp)))
     val done = afterDurable(p, logged)
     openSync = Some((p, gcp, done))
     lastEnqueued = done
@@ -252,6 +268,8 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       val durable = if durableThrough.exists(Ordering[LogPosition].gteq(_, p)) then Future.unit else lastEnqueued
       (bytes, durable)
     val bytes = inWindow.orElse:
+      // A record not yet durable is not readable. Waiting past the limit breaks the translog, as a sync does: the
+      // batch holding it has outlasted the log's own failure detection, so the log is as good as broken
       await(durable, s"waiting for translog location $p")
       Option.when(Ordering[LogPosition].gteq(p, log.start))(log.readAt(p))
     bytes.map(TranslogRecords.decode) match
@@ -329,14 +347,18 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       if !pendingTranslogRecovery.get() then
         throw new IllegalStateException("Engine has already been recovered")
       try
-        val above = state.synchronized(loaded().opsAbove(localCheckpoint)._1)
-        val toReplay = localCheckpoint < recoverUpToSeqNo && above > 0
-        if toReplay then
-          throw new UnsupportedOperationException(
-            s"Replaying the Aspen translog of $shardId above local checkpoint $localCheckpoint is not built yet")
+        val recovered =
+          if localCheckpoint < recoverUpToSeqNo then
+            try
+              val snapshot = newSnapshot(localCheckpoint + 1, recoverUpToSeqNo, requiredFullRange = false)
+              try runner.run(snapshot)
+              finally snapshot.close()
+            catch case NonFatal(e) => throw new TranslogException(shardId, "failed to recover from translog", e)
+          else
+            0
         pendingTranslogRecovery.set(false)
         listener.onAfterTranslogRecovery()
-        0
+        recovered
       catch
         case e: Exception =>
           pendingTranslogRecovery.set(true)
@@ -345,15 +367,119 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
           throw e
     finally held.close()
 
-  override def restoreLocalHistoryFromTranslog(processedCheckpoint: Long,
-                                               runner: TranslogRecoveryRunner): Int =
-    throw new UnsupportedOperationException("Restoring local history from the Aspen translog is not built yet")
+  override def restoreLocalHistoryFromTranslog(processedCheckpoint: Long, runner: TranslogRecoveryRunner): Int =
+    val held = context.readLock.acquire()
+    try
+      ensureOpen()
+      val snapshot = newSnapshot(processedCheckpoint + 1, Long.MaxValue, requiredFullRange = false)
+      try runner.run(snapshot)
+      finally snapshot.close()
+    finally held.close()
 
   override def newChangesSnapshot(fromSeqNo: Long, toSeqNo: Long, requiredFullRange: Boolean): Translog.Snapshot =
-    throw new UnsupportedOperationException("Snapshots of the Aspen translog are not built yet")
+    ensureOpen()
+    newSnapshot(fromSeqNo, toSeqNo, requiredFullRange)
 
+  /** As `Translog.trimOperations`: operations of terms below `belowTerm` and above `aboveSeqNo`, added before now, are
+    * dropped from every later read. Appends a `TrimRecord` saying so and waits until it is durable
+    */
   override def trimOperationsFromTranslog(belowTerm: Long, aboveSeqNo: Long): Unit =
-    throw new UnsupportedOperationException("Trimming operations from the Aspen translog is not built yet")
+    val held = context.readLock.acquire()
+    try
+      ensureOpen()
+      val term = config.getPrimaryTermSupplier.getAsLong
+      if term < belowTerm then
+        throw new IllegalArgumentException("Trimming the translog can only be done for terms lower than the current " +
+          s"one. Trim requested for term [ $belowTerm ] , current is [ $term ]")
+      val done = state.synchronized:
+        val index = loaded()
+        // Sorts after the last operation added (or, after a load, the last record) and not after the marker
+        val before = LogPosition(lastWrite.generation, lastWrite.translogLocation.toInt + 1)
+        val trim = TrimRecord(belowTerm, aboveSeqNo, before)
+        val (p, logged) = enqueue(TranslogRecords.encode(trim))
+        index.addTrim(trim, p)
+        pending.add(Pending(p, None, None))
+        lastEnqueued = afterDurable(p, logged)
+        lastEnqueued
+      await(done, s"trimming operations below term $belowTerm above seqNo $aboveSeqNo")
+    catch
+      case e: AlreadyClosedException =>
+        listener.onFailure("translog operations trimming failed", e)
+        throw e
+      case e: Exception =>
+        try listener.onFailure("translog operations trimming failed", e)
+        catch case inner: Exception => e.addSuppressed(inner)
+        throw new TranslogException(shardId, "failed to trim translog operations", e)
+    finally held.close()
+
+  /** A snapshot of the winning operations of sequence numbers `from` to `to`, registered while open. Fails as
+    * `Translog.newSnapshot` does, but at once, when `requiredFullRange` and a sequence number in range is missing
+    */
+  private def newSnapshot(from: Long, to: Long, requiredFullRange: Boolean): Snapshot =
+    require(from <= to, s"from_seq_no [$from] > to_seq_no [$to]")
+    require(from >= 0, s"from_seq_no must be non-negative [$from]")
+    state.synchronized:
+      val winners = loaded().winners(from, to)
+      val last = winners.positions.lastOption
+      val durable =
+        if last.forall(l => durableThrough.exists(Ordering[LogPosition].gteq(_, l))) then Future.unit
+        else lastEnqueued
+      if requiredFullRange then
+        firstMissing(winners.seqNos, from, to).foreach: missing =>
+          throw new MissingHistoryOperationsException(s"Not all operations between from_seqno [$from] and to_seqno " +
+            s"[$to] found; the first missing is [$missing]")
+      val snapshot = new Snapshot(winners, durable)
+      winners.positions.headOption.foreach(first => openSnapshots.put(snapshot, first))
+      snapshot
+
+  /** The first position an open snapshot still reads, if any: the log is never trimmed past it */
+  private[opensearch] def oldestSnapshotPosition: Option[LogPosition] = state.synchronized:
+    openSnapshots.valuesIterator.minOption
+
+  /** Reads the winners' records from the log in order, once every one of them is durable. It holds no lock while
+    * reading. `close` releases its registration and its cursor
+    */
+  private final class Snapshot(winners: OpIndex.Winners, durable: Future[Unit]) extends Translog.Snapshot:
+    private var cursor: LogCursor = null
+    private var nextIndex = 0
+    private val closedOnce = new AtomicBoolean(false)
+
+    override def totalOperations(): Int = winners.positions.size
+
+    override def skippedOperations(): Int = winners.dropped
+
+    override def next(): Translog.Operation =
+      if nextIndex >= winners.positions.size then
+        null
+      else
+        if cursor == null then
+          await(durable, "waiting for the positions of a translog snapshot")
+          cursor = log.read(winners.positions.head)
+        val wanted = winners.positions(nextIndex)
+        var found: Translog.Operation = null
+        while found == null do
+          if !cursor.hasNext then
+            throw new IOException(s"The translog of $shardId ended before position $wanted")
+          val (p, bytes) = cursor.next()
+          if p == wanted then
+            TranslogRecords.decode(bytes) match
+              case OpRecord(op) => found = op
+              case other => throw new IOException(s"Expected an operation at $p of the translog of $shardId: $other")
+          else if Ordering[LogPosition].gt(p, wanted) then
+            throw new IOException(s"Position $wanted of the translog of $shardId is gone")
+        nextIndex += 1
+        if nextIndex == winners.positions.size then closeCursor()
+        found
+
+    override def close(): Unit =
+      if closedOnce.compareAndSet(false, true) then
+        closeCursor()
+        state.synchronized(openSnapshots.remove(this))
+
+    private def closeCursor(): Unit =
+      if cursor != null then
+        cursor.close()
+        cursor = null
 
   override def skipTranslogRecovery(): Unit =
     assert(pendingTranslogRecovery.get(), "translogRecovery is not pending but should be")
@@ -394,9 +520,10 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
             case OpRecord(op) => index.add(p, op.seqNo, op.primaryTerm, bytes.length)
             case trim: TrimRecord => index.addTrim(trim, p)
             case GlobalCheckpointRecord(gcp, _) =>
-              syncedThrough = Some(p)
-              lastSyncedGlobalCheckpoint = gcp
-          durableThrough = Some(p)
+              if syncedThrough.forall(Ordering[LogPosition].lt(_, p)) then
+                syncedThrough = Some(p)
+                lastSyncedGlobalCheckpoint = gcp
+          durableThrough = Some(maxOf(durableThrough, p))
       finally cursor.close()
       val end = log.end
       lastWrite = new Translog.Location(end.segment, end.offset - 1L, Int.MaxValue)
@@ -424,10 +551,18 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
 
 object AspenTranslogManager:
   private val SyncPermits = Int.MaxValue
-  private val NoSeqNo = Long.MinValue
 
-  /** A record enqueued and not yet processed as durable: an operation's `seqNo`, or a global checkpoint */
-  private final case class Pending(position: LogPosition, seqNo: Long, globalCheckpoint: Option[Long])
+  /** A record enqueued and not yet processed as durable: an operation's `seqNo`, a global checkpoint, or neither (a
+    * trim marker)
+    */
+  private final case class Pending(position: LogPosition, seqNo: Option[Long], globalCheckpoint: Option[Long])
+
+  /** The first sequence number from `from` to `to` that `seqNos` (in order, all in range) lacks */
+  private def firstMissing(seqNos: IndexedSeq[Long], from: Long, to: Long): Option[Long] =
+    val gap = seqNos.indices.find(i => seqNos(i) != from + i)
+    gap match
+      case Some(i) => Some(from + i)
+      case None => Option.when(from + seqNos.size <= to)(from + seqNos.size)
 
   private def maxOf(current: Option[LogPosition], p: LogPosition): LogPosition =
     current.fold(p)(Ordering[LogPosition].max(_, p))
