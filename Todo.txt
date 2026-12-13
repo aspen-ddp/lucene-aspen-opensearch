@@ -1,0 +1,134 @@
+lucene-aspen-opensearch: closing the gap with OpenSearch, in priority order
+
+What OpenSearch has today, with remote-backed storage and segment replication: acknowledged writes survive the
+loss of every node (remote translog, fenced with conditional writes since 3.10), replicas see each refresh
+(segment replication), and a replica is promoted in seconds when its primary fails. Each node keeps local copies
+of the segments it serves.
+
+What lucene-aspen already provides, as a library this project uses: atomic commits under a fenced write.lock, safe
+deletion under readers, copy-free remote readers, mirror readers that match local-disk search, NRT readers with
+refresh-level visibility (AspenNrtPublisher, AspenNrtReaderManager), and a durable, fenced operation log (AspenLog)
+that a new writer replays. See ../lucene-aspen/docs/Design.md.
+
+This project is route B (docs/Design.md): an AspenDirectory per shard, replicas reading the primary's index in place,
+no local copies. Items 1 to 3 build the plugin. Item 4 closes the failover gap. Items 5 and 6 are performance and
+long-term cleanup. lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the
+item needs them, and published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen".
+
+1. OpenSearch translog over AspenLog ("plan 2")
+   Gap: OpenSearch's translog writes local files, and its remote translog goes to an object store. A shard whose
+   index lives in Aspen needs its translog in Aspen too, or a dead primary loses acknowledged writes.
+   Recommended fix: write and carry out the implementation plan for this project's first part, designed in
+   docs/superpowers/specs/2026-12-12-opensearch-translog-design.md. No plan exists yet: it was left until AspenLog
+   was built, so it could be written against the real API.
+   - First, before any engine code: check that Aspen and its dependencies load in an OpenSearch plugin. OpenSearch
+     refuses a plugin whose jars contain classes on its own classpath ("jar hell"). Aspen brings protobuf-java
+     (through ScalaPB) and Netty 4.2.19; OpenSearch ships protobuf-java 3.25.8 and Netty 4.2.20, and possibly
+     snakeyaml and BouncyCastle too. Build a minimal plugin zip with lucene-aspen in it, install it in an OpenSearch
+     3.10.1 node, and shade (rename) the clashing packages in the zip until it loads.
+   - Project setup mirroring lucene-aspen (sbt, Scala 3, CLAUDE.md, docs/Design.md, dated specs), depending on
+     lucene-aspen (sbt publishLocal) and OpenSearch 3.10.1, building a plugin zip.
+   - AspenTranslogManager: OpenSearch's TranslogManager over one AspenLog named "translog", keeping no local files.
+     It follows InternalTranslogManager method by method: add without waiting, sync waiting for durability,
+     persisted checkpoints, recovery and changes snapshots, trim markers, a global-checkpoint record per sync,
+     trimming by OpenSearch's deletion policy, stats.
+   - AspenEngine (InternalEngine with createTranslogManager overridden) and AspenEnginePlugin (an EnginePlugin
+     enabled by an index setting).
+   - Work-arounds for OpenSearch internals kept from plugins: reach InternalEngine's LocalCheckpointTracker by
+     reflection, and write a scratch local translog before each engine starts, because Store.trimUnsafeCommits
+     reads the global checkpoint from a local file (item 6 removes both).
+   - Tested at the engine level on an in-memory Aspen system: index with Durability.REQUEST, crash the engine
+     without a flush, open a new engine once the lease expires, check every acknowledged operation is recovered
+     and the old engine can neither append nor commit.
+   Needs from lucene-aspen: probably nothing. AspenLog already has enqueue (positions at once, durability later),
+   read, readAt, start, end and trimBefore. One open choice: OpenSearch's rollTranslogGeneration starts a new
+   segment in the spec, and AspenLog has no call for that; either ask for a small AspenLog.roll() or make rolling do
+   nothing, since trimming is by position.
+   Longer term, a client-only Aspen artifact (without server dependencies such as RocksDB) would shrink what the
+   plugin bundles and shades; that change would be in Aspen.
+
+2. OpenSearch store plugin: an AspenDirectory per shard
+   Gap: item 1 is tested against an engine, not a running cluster. Nothing yet gives an OpenSearch shard an
+   AspenDirectory, so no real index can use Aspen.
+   Recommended fix: an IndexStorePlugin in this project.
+   - A DirectoryFactory returning an AspenDirectory for each shard, enabled by the same index setting as item 1's
+     engine, so the store and the engine are always used together.
+   - One AspenClient per node, configured from node settings (how to reach the Aspen system), shared by all shards;
+     DirectoryOptions.holder set to the node id.
+   - A fixed mapping from shard to Aspen index (index UUID and shard number), with the index created when the shard
+     is first allocated and deleted (AspenIndex.delete) when OpenSearch deletes the index, not when a shard moves.
+   - Shard relocation and node restart open the same Aspen index again instead of copying files: recovery from
+     the peer or the remote store is replaced by opening the index and replaying item 1's translog.
+   - Tested with OpenSearch's integration test framework on a small in-process cluster over an in-memory Aspen
+     system: create, index, refresh, search, restart a node, delete.
+   Needs from lucene-aspen: a shared scheduler. Each AspenDirectory starts its own lease-renewal thread, and each
+   writer its own reclaimer; a node serving hundreds of shards (primaries and replicas) would run hundreds of
+   threads. Let DirectoryOptions take a shared ScheduledExecutorService. Leases stay per index (they live in each
+   index's own tree). AspenIndex create, open and delete, and the shared block cache, already cover the rest.
+
+3. Copy-free replicas and primary promotion in OpenSearch
+   Gap: OpenSearch's replicas copy segments from the primary (segment replication) or re-index (document
+   replication). Route B's point is that replicas read the primary's index in place, but OpenSearch has no replica
+   mode for that.
+   Recommended fix: a replica engine in this project that opens the primary's Aspen index read-only.
+   - Replica shards use AspenNrtReaderManager on the primary's index: the primary publishes each refresh with
+     AspenNrtPublisher, and a replica's refresh is openIfChanged, with no files copied. This replaces segment
+     replication's checkpoint and file-copy steps; replicas still receive the primary's operations for their
+     sequence-number bookkeeping, as segment-replication replicas do, but do not index them.
+   - Promotion: when the cluster manager promotes a replica, its engine takes write.lock (a takeover) on the
+     directory it already has open, replays item 1's translog from the last commit's recorded position, and
+     switches to the primary engine. Until item 4 lands, the takeover waits for the old primary's lease to expire.
+   - Choose between a reader engine of OpenSearch's own (as its warm tier and searchable snapshots do) and
+     reusing segment replication's NRTReplicationEngine with the copy step replaced; the first avoids depending
+     on segment replication internals. Write a spec first: this is the part of route B furthest from OpenSearch's
+     design.
+   - Tested in-process: index on the primary, see each refresh on replicas, kill the primary node, check the
+     promoted replica serves every acknowledged write.
+   Needs from lucene-aspen: metadata with each published refresh. OpenSearch replicas expect, with each refresh, the
+   primary term, the sequence-number checkpoints and the segment infos version (its ReplicationCheckpoint).
+   AspenNrtPublisher publishes only the segment infos and their files. Ask for publish(metadata), storing a small
+   key-value map in the checkpoint record, and for AspenNrtReaderManager to expose the metadata of the point it
+   shows. That changes a stored format (a version bump there). Promotion itself needs nothing new: a directory
+   serving NRT readers can already take write.lock.
+
+4. Writer failover in seconds
+   Gap: a crashed writer's write.lock can be taken only once its lease expires (leaseExpiry, 30 s by default);
+   OpenSearch promotes a replica in seconds.
+   Recommended fix: a takeover that does not wait for the lease, used when OpenSearch's cluster manager promotes a
+   replica: it has already decided the primary failed, and bumps the primary term. In lucene-aspen a takeover bumps
+   the fence's epoch, and every metadata-changing writer transaction, reclaimer pass, NRT publish and log append
+   takes a shared revision lock on the fence at the revision its own takeover committed at, so the old writer's later
+   writes are refused whatever its state. Waiting for the lease protects only a live writer's liveness, not the
+   data: breaking the lock is safe for data, and cuts off a writer that was in fact alive (its in-flight appends fail
+   and are never acknowledged). Item 3's promotion breaks the lock, then takes it.
+   A planned handoff needs nothing new: a writer that closes its directory releases the fence, so the next writer
+   does not wait out the lease. Relocation should close the old primary's writer before the new one opens.
+   Needs from lucene-aspen: AspenDirectory.breakLock(name), overwriting the fence with the next epoch, marked
+   released, at the revision read, without the lease check; a normal obtainLock then succeeds at once. The old
+   instance's lease stays until it expires, so files its readers have open are not freed early. Forced
+   AspenIndex.delete already fences a live writer the same way. Tests and lucene-aspen's Design.md go with it.
+
+5. Caches and prewarming
+   Gap: OpenSearch serves from local disk (its hot tier) and caches remote data on disk (its warm tier).
+   lucene-aspen's mirror mode is the counterpart of the hot tier and its remote mode of the warm tier, but its block
+   cache is on-heap only, mirror mode copies whole indexes with no size limit, and a refresh can start with a burst
+   of cache misses.
+   Recommended fix in this project: map OpenSearch's tiers onto the modes (an index setting choosing mirror or
+   remote mode, mirror paths under the node's data path), and prewarm on each replica refresh once lucene-aspen can.
+   Needs from lucene-aspen, in this order: prewarming a newly visible commit's or checkpoint's segments before
+   readers switch to it; cancelling a mirror NRT download that a newer checkpoint supersedes; an on-disk cache tier
+   for remote mode and a size limit for mirror mode built on it; an off-heap block cache. All are library work
+   listed in lucene-aspen's own Todo.txt.
+
+6. Upstream OpenSearch changes, replacing the plugin's work-arounds
+   Gap: items 1 and 3 work around internals OpenSearch keeps from plugins. Reflection and a scratch local translog
+   are fragile across OpenSearch versions, and a replica mode built outside OpenSearch must track its internals.
+   Recommended fix: propose upstream, together, once items 1 to 3 work:
+   - A protected accessor for InternalEngine's LocalCheckpointTracker, or a persisted-seqno consumer passed to
+     createTranslogManager.
+   - A TranslogManager hook for the global checkpoint, so Store.trimUnsafeCommits does not read a local translog
+     file.
+   - A replica mode for directories that share the primary's index (item 3), so copy-free replicas are a supported
+     configuration rather than a plugin's engine.
+   Then remove the reflection and the scratch translog from this project.
+   Needs from lucene-aspen: nothing.
