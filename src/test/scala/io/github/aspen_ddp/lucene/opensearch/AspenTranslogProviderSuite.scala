@@ -25,8 +25,10 @@ class AspenTranslogProviderSuite extends AspenOpenSearchSuite:
   /** Runs `body` with a shard over `dir`, then closes the directories */
   private def withShard[T](dir: AspenDirectory, others: AspenDirectory*)(body: ShardFixture => T): T =
     val pool = new TestThreadPool("aspen-translog-provider")
-    try body(ShardFixture(dir, pool))
+    val shard = ShardFixture(dir, pool)
+    try body(shard)
     finally
+      shard.close()
       ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
       (dir +: others).foreach(d => Try(d.close()))
 
@@ -128,11 +130,13 @@ class AspenTranslogProviderSuite extends AspenOpenSearchSuite:
 
   atest("a store not over an AspenDirectory fails naming the setting"):
     val pool = new TestThreadPool("aspen-translog-provider")
+    val shard = ShardFixture(new ByteBuffersDirectory(), pool)
     try
-      val shard = ShardFixture(new ByteBuffersDirectory(), pool)
       val e = intercept[IllegalStateException](AspenTranslogProvider.aspenDirectoryOf(shard.store))
       assert(e.getMessage.contains("index.aspen.enabled"), e.getMessage)
       val e2 = intercept[IllegalStateException](provider.readLastSyncedGlobalCheckpoint(shard.context, "u"))
       assert(e2.getMessage.contains("index.aspen.enabled"), e2.getMessage)
       Future.successful(succeed)
-    finally ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+    finally
+      shard.close()
+      ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)

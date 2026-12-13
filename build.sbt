@@ -23,6 +23,9 @@ lazy val root = (project in file(".")).
       "io.github.aspen-ddp" %% "aspen"      % aspenVersion % "test->test",
       "org.opensearch"      %  "opensearch" % openSearchVersion % Provided,
       "org.opensearch.test" %  "framework"  % openSearchVersion % Test,
+      // OpenSearch's engine logs through log4j-core (OpenSearch's version); src/test/resources/log4j2-test.xml keeps
+      // test output to warnings
+      "org.apache.logging.log4j" % "log4j-core" % "2.25.5" % Test,
       "org.scalatest"       %% "scalatest"  % "3.2.18" % Test,
     ),
 
@@ -30,6 +33,7 @@ lazy val root = (project in file(".")).
     Test / fork := true,
     Test / testForkedParallel := true,
     Test / javaOptions ++= "-ea" +: quietJvm,
+    Test / javaOptions += s"-Djava.util.logging.config.file=${(Test / resourceDirectory).value / "logging.properties"}",
 
     // One jar of this project and its runtime dependencies. Provided dependencies (OpenSearch, so Lucene) are left out
     assembly / assemblyJarName := s"${name.value}-${version.value}-assembly.jar",

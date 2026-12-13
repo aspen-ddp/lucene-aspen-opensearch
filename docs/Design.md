@@ -5,10 +5,9 @@ translog in Aspen through lucene-aspen. It is kept up to date with the code (see
 yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** designed, nothing built yet. The translog is specified
-(`docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising
-`2026-12-12-opensearch-translog-design.md`); the store plugin, copy-free replicas and fast failover are outlined below
-and in `Todo.txt`.
+**Status:** the translog is being built (see "The translog" for what is implemented); it is specified in
+`docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising `2026-12-12-opensearch-translog-design.md`.
+The store plugin, copy-free replicas and fast failover are outlined below and in `Todo.txt`.
 
 ## What it is
 
@@ -60,7 +59,7 @@ item 6). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
 - **A store shared with the primary (planned, item 3):** a replica mode in which replicas neither commit nor copy files.
   Needs its own spec.
 
-## The translog (planned)
+## The translog (partly implemented)
 
 Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In short:
 
@@ -74,8 +73,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   the read-only view segment by segment, from the last segment in which a record starts back towards the start,
   stopping at the first that holds a global-checkpoint record; a missing log, another history or no such record fails
   `TranslogCorruptedException` (source `aspen log translog of <index>`). `createNewHistory` fails
-  `LockObtainFailedException` at once while a crashed writer's lease holds `write.lock`. `newTranslogManager` is still
-  planned (with `AspenTranslogManager`).
+  `LockObtainFailedException` at once while a crashed writer's lease holds `write.lock`. `newTranslogManager` creates
+  an `AspenTranslogManager` with the provider's `LogOptions` and read window (16 MiB by default).
 - `AspenTranslogManager` implements OpenSearch's `TranslogManager` over one `AspenLog` named `translog`, whose history
   id is the translog UUID. It keeps no local files: it adds operations without waiting (`AspenLog.enqueue`), syncs by
   waiting for durability, marks sequence numbers persisted, replays and snapshots by sequence number from an
@@ -83,6 +82,44 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   own, and trims by OpenSearch's deletion policy (`AspenLog.trimBefore`). `Translog.Location` is the log position
   (generation = segment, location = offset); rolling a generation does nothing. Both durability modes keep OpenSearch's
   semantics.
+- **Implemented in `AspenTranslogManager`:** adding, syncing, persisted sequence numbers, reads by location, stats.
+  - *Binding.* The `AspenLog` is created with the manager, which touches nothing in Aspen; the log binds, and an
+    in-memory index of its retained operations (`OpIndex`: position, sequence number, term and size of each op, and
+    the trim markers) is loaded by one scan, on the first call that needs them, once the engine's `IndexWriter` holds
+    `write.lock`. The initial last synced global checkpoint comes from the read-only view, so the deletion policy's
+    calls while the writer opens never bind the log.
+  - *Adding.* `add` encodes the op, refuses one over `maxRecordBytes` with `IllegalArgumentException` before it joins
+    a batch (the log stays usable), and joins the next batch with `AspenLog.enqueue`, returning its location at once.
+  - *Syncing.* A sync enqueues a global-checkpoint record (the engine's global checkpoint and primary term) after the
+    ops it covers and waits until it is durable: batches commit in order, so the ops are too. When a record becomes
+    durable, the sequence numbers of the ops up to it are passed, in log order, to the engine's
+    persisted-sequence-number consumer, before the sync returns; a global-checkpoint record becomes the last synced
+    global checkpoint. `ensureTranslogSynced` writes nothing and returns `false` when a durable global-checkpoint record
+    already follows the locations, and joins a record already in flight when one follows them. `syncTranslog` writes
+    one only when an op was added since the last durable one or the global checkpoint moved, which is also when
+    `isTranslogSyncNeeded` is true (as `TranslogWriter.syncNeeded`). So with `Durability.ASYNC` an op is usually
+    durable in Aspen at once, but counts as unsynced until the next sync. Waits are bounded by four times the
+    directory's `ioTimeout`, as the log's own blocking calls are; `drainSync` blocks new syncs until released.
+  - *Failure.* A failed batch breaks the log; a sync that times out is treated alike. The cause becomes the tragic
+    exception (`getTragicExceptionIfClosed`), thrown as is by the call that met it, and every later call throws
+    `AlreadyClosedException` with it as the cause, so the engine fails the shard. A failed sync is also reported to
+    the engine's translog event listener.
+  - *Reads.* `readOperation` reads from a window of the most recently added records (by bytes), else from the log
+    with `readAt`, waiting first if the op is not yet durable; a position before the start or a non-op record is
+    `null`.
+  - *Stats.* Exact, from `OpIndex`: total ops and bytes, and uncommitted ones, those with a sequence number above the
+    deletion policy's safe-commit local checkpoint. The earliest age is that of the oldest retained op, counted from
+    when this manager added or loaded it. `shouldPeriodicallyFlush` follows `InternalTranslogManager`: the bytes above
+    the last commit's local checkpoint reach the threshold, and a new commit would cover more (the processed
+    checkpoint is past the last commit's) or all of them. `getTranslogGeneration` is the segment of the last write.
+  - *Locks.* A fair semaphore gates syncs (`drainSync` takes every permit); a completion lock serializes durable
+    records' processing, and the persisted-sequence-number consumer is called under it; a state lock guards the
+    manager's fields, never held across a call into OpenSearch. They are taken in that order. `add` holds the
+    engine's read lock, as `Translog.add` does.
+- **Planned in `AspenTranslogManager`:** replaying (`recoverFromTranslog` handles only a log with nothing to replay;
+  `restoreLocalHistoryFromTranslog`), snapshots and trim markers (`trimOperationsFromTranslog`); then retention
+  (`trimUnreferencedReaders`, `trimUnreferencedTranslogFiles`, `setMinSeqNoToKeep`). These are Tasks 10 and 11 of
+  `docs/superpowers/plans/2026-12-13-translog-provider.md`. Until then the log keeps every operation.
 - The log is fenced by the shard's `write.lock`, which the engine's `IndexWriter` holds; a primary that was taken over
   can append nothing, and its successor replays every operation it acknowledged.
 - No work-arounds: no reflection and no local translog files, through the fork's translog provider.
@@ -131,7 +168,9 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 - **Failover waits for the lease** until `Todo.txt` item 4 lands: a crashed primary's `write.lock` can be taken only
   once its lease expires (30 s by default).
 - **Oversized operations are refused.** An operation larger than `AspenLog`'s record limit (16 MiB by default) fails
-  rather than being split across transactions.
+  rather than being split across transactions. `InternalEngine` adds to the translog after giving the operation a
+  sequence number and writing it to Lucene, so a refused operation leaves a gap that holds the shard's local checkpoint
+  back until the shard recovers. Refusing such documents before they are indexed is still to be designed.
 
 ## Open work
 

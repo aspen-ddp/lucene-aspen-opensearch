@@ -16,8 +16,11 @@ abstract class AspenOpenSearchSuite extends IntegrationTestSuite:
 
   override def testIda: IDA = RandomAccessReedSolomon(5, 3, 4, 64)
 
-  /** Runs a blocking call off the test's own execution context */
-  def blockingly[T](fn: => T): Future[T] = Future(blocking(fn))(using ExecutionContext.global)
+  /** Runs a blocking call off the test's own execution context. A `LinkageError` (a class OpenSearch's test classes
+    * could not load or initialise) fails the test, rather than leaving its future incomplete
+    */
+  def blockingly[T](fn: => T): Future[T] =
+    Future(blocking(try fn catch case e: LinkageError => throw new RuntimeException(e)))(using ExecutionContext.global)
 
   def poolAllocatorId: ObjectAllocatorId = PoolObjectAllocatorId(radicle.poolId)
 
