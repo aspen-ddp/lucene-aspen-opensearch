@@ -40,6 +40,14 @@ import scala.util.{Failure, Success, Try}
   * `trimOperationsFromTranslog` appends a `TrimRecord` whose `appliesBefore` sorts after every record before it and
   * not after the marker itself, and waits for it.
   *
+  * '''Retention.''' Trimming frees the log before the first operation above `min(the safe commit's local
+  * checkpoint, setMinSeqNoToKeep's value - 1)`, or up to the log's end if there is none, but never past the first
+  * position of an open snapshot. If that passes the newest global-checkpoint record, the record is re-appended first
+  * and waited for, so the provider always finds one in the tail. A trim marker needs no such care: it covers only
+  * operations before itself, so once the log is trimmed past it no retained operation matches it. The `OpIndex` drops
+  * what is trimmed before the log is trimmed, so no snapshot opened meanwhile reads it. `rollTranslogGeneration` syncs,
+  * as `Translog.rollGeneration` does, so the trim that follows a flush's commit frees what the commit covers at once.
+  *
   * '''Locks.''' Three, always taken in this order:
   *  - `syncGate`, a fair semaphore: each sync holds one permit while it runs; `drainSync` takes them all.
   *  - `completion`: serializes the processing of durable records, so that the consumer sees the sequence numbers in log
@@ -54,7 +62,8 @@ import scala.util.{Failure, Success, Try}
   * '''Failure.''' A failed batch breaks the log, and a sync that times out is treated alike: the cause becomes the
   * tragic exception, thrown as is by the call that met it; every later call throws `AlreadyClosedException` with it as
   * the cause, so the engine fails the shard. An operation larger than `maxRecordBytes` fails `IllegalArgumentException`
-  * before it joins a batch, and the log stays usable.
+  * before it joins a batch, and the log stays usable. A failed or timed-out trim breaks nothing: the log keeps the
+  * records, and the next trim tries again.
   *
   * @param readWindowBytes how many bytes of the most recently added operations are kept for `readOperation`
   */
@@ -104,7 +113,10 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   private var openSync: Option[(LogPosition, Long, Future[Unit])] = None
   /** Completes once the last record enqueued is processed as durable */
   private var lastEnqueued: Future[Unit] = Future.unit
-  private var minSeqNoToKeep = Long.MinValue
+  /** Set by `setMinSeqNoToKeep`: the operations from this sequence number on are kept */
+  private var minSeqNoToKeep: Option[Long] = None
+  /** The sequence number the last trim kept the operations above, unless a snapshot held it back */
+  private var trimmedAbove: Option[Long] = None
   /** The first position of each open snapshot */
   private val openSnapshots = mutable.HashMap.empty[Snapshot, LogPosition]
 
@@ -201,18 +213,21 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
 
   override def syncTranslog(): Unit =
     ensureOpen()
-    syncing("translog sync failed"):
-      val gcp = config.getGlobalCheckpointSupplier.getAsLong
-      val waitFor = state.synchronized:
-        loaded()
-        if !unsyncedLocked(gcp) then
-          None
-        else
-          openSync match
-            case Some((q, value, f)) if value == gcp && lastOp.forall(Ordering[LogPosition].gt(q, _)) => Some(f)
-            case _ => Some(enqueueSync(gcp))
-      waitFor.foreach(f => await(f, "syncing the translog"))
+    syncing("translog sync failed")(syncAll())
     listener.onAfterTranslogSync()
+
+  /** Makes every operation added and the current global checkpoint durable, unless they already are */
+  private def syncAll(): Unit =
+    val gcp = config.getGlobalCheckpointSupplier.getAsLong
+    val waitFor = state.synchronized:
+      loaded()
+      if !unsyncedLocked(gcp) then
+        None
+      else
+        openSync match
+          case Some((q, value, f)) if value == gcp && lastOp.forall(Ordering[LogPosition].gt(q, _)) => Some(f)
+          case _ => Some(enqueueSync(gcp))
+    waitFor.foreach(f => await(f, "syncing the translog"))
 
   /** Runs a sync under a permit of `syncGate`. A failure goes to the event listener (which fails the engine) and is
     * rethrown
@@ -253,10 +268,27 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
     val released = new AtomicBoolean(false)
     () => if released.compareAndSet(false, true) then syncGate.release(SyncPermits)
 
-  /** Waits for `f`, for as long as the log's own blocking calls; a timeout breaks the translog */
-  private def await(f: Future[Unit], what: String): Unit =
+  /** Waits for `f`, for as long as the log's own blocking calls. A timeout breaks the translog if `breaks` */
+  private def await(f: Future[Unit], what: String, breaks: Boolean = true): Unit =
     try Await.result(f, waitLimit)
-    catch case e: TimeoutException => throw broken(new IOException(s"Timed out after $waitLimit $what", e))
+    catch
+      case e: TimeoutException =>
+        val timedOut = new IOException(s"Timed out after $waitLimit $what", e)
+        throw (if breaks then broken(timedOut) else timedOut)
+
+  /** Runs `body` as `InternalTranslogManager` runs its translog calls: a failure goes to the event listener (which
+    * fails the engine) and is rethrown, wrapped in a `TranslogException` saying `message` unless the translog is closed
+    */
+  private def failing[T](reason: String, message: String)(body: => T): T =
+    try body
+    catch
+      case e: AlreadyClosedException =>
+        listener.onFailure(reason, e)
+        throw e
+      case e: Exception =>
+        try listener.onFailure(reason, e)
+        catch case inner: Exception => e.addSuppressed(inner)
+        throw new TranslogException(shardId, message, e)
 
   // --- reading
 
@@ -331,9 +363,18 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
 
   override def shouldRollTranslogGeneration(): Boolean = false
 
+  /** As `InternalTranslogManager`'s, where `Translog.rollGeneration` syncs first: syncs, without telling the event
+    * listener (so the flush that calls this commits with a fresh last synced global checkpoint), then trims
+    */
   override def rollTranslogGeneration(): Unit =
     val held = context.readLock.acquire()
-    try ensureOpen()
+    try
+      failing("translog roll generation failed", "failed to roll translog"):
+        ensureOpen()
+        syncGate.acquire()
+        try syncAll()
+        finally syncGate.release()
+        trimUnreferencedReaders()
     finally held.close()
 
   // --- recovery
@@ -386,30 +427,23 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   override def trimOperationsFromTranslog(belowTerm: Long, aboveSeqNo: Long): Unit =
     val held = context.readLock.acquire()
     try
-      ensureOpen()
-      val term = config.getPrimaryTermSupplier.getAsLong
-      if term < belowTerm then
-        throw new IllegalArgumentException("Trimming the translog can only be done for terms lower than the current " +
-          s"one. Trim requested for term [ $belowTerm ] , current is [ $term ]")
-      val done = state.synchronized:
-        val index = loaded()
-        // Sorts after the last operation added (or, after a load, the last record) and not after the marker
-        val before = LogPosition(lastWrite.generation, lastWrite.translogLocation.toInt + 1)
-        val trim = TrimRecord(belowTerm, aboveSeqNo, before)
-        val (p, logged) = enqueue(TranslogRecords.encode(trim))
-        index.addTrim(trim, p)
-        pending.add(Pending(p, None, None))
-        lastEnqueued = afterDurable(p, logged)
-        lastEnqueued
-      await(done, s"trimming operations below term $belowTerm above seqNo $aboveSeqNo")
-    catch
-      case e: AlreadyClosedException =>
-        listener.onFailure("translog operations trimming failed", e)
-        throw e
-      case e: Exception =>
-        try listener.onFailure("translog operations trimming failed", e)
-        catch case inner: Exception => e.addSuppressed(inner)
-        throw new TranslogException(shardId, "failed to trim translog operations", e)
+      failing("translog operations trimming failed", "failed to trim translog operations"):
+        ensureOpen()
+        val term = config.getPrimaryTermSupplier.getAsLong
+        if term < belowTerm then
+          throw new IllegalArgumentException("Trimming the translog can only be done for terms lower than the " +
+            s"current one. Trim requested for term [ $belowTerm ] , current is [ $term ]")
+        val done = state.synchronized:
+          val index = loaded()
+          // Sorts after the last operation added (or, after a load, the last record) and not after the marker
+          val before = LogPosition(lastWrite.generation, lastWrite.translogLocation.toInt + 1)
+          val trim = TrimRecord(belowTerm, aboveSeqNo, before)
+          val (p, logged) = enqueue(TranslogRecords.encode(trim))
+          index.addTrim(trim, p)
+          pending.add(Pending(p, None, None))
+          lastEnqueued = afterDurable(p, logged)
+          lastEnqueued
+        await(done, s"trimming operations below term $belowTerm above seqNo $aboveSeqNo")
     finally held.close()
 
   /** A snapshot of the winning operations of sequence numbers `from` to `to`, registered while open. Fails as
@@ -473,8 +507,8 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
 
     override def close(): Unit =
       if closedOnce.compareAndSet(false, true) then
-        closeCursor()
-        state.synchronized(openSnapshots.remove(this))
+        try closeCursor()
+        finally state.synchronized(openSnapshots.remove(this))
 
     private def closeCursor(): Unit =
       if cursor != null then
@@ -489,14 +523,57 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
     if pendingTranslogRecovery.get() then
       throw new IllegalStateException(s"$shardId flushes are disabled - pending translog recovery")
 
-  // --- retention: the deletion policy is not applied yet, so the log keeps every operation
+  // --- retention: by the safe commit's local checkpoint and `setMinSeqNoToKeep`; not by size or age
 
-  override def trimUnreferencedTranslogFiles(): Unit = ()
+  override def trimUnreferencedTranslogFiles(): Unit =
+    val held = context.readLock.acquire()
+    try
+      failing("translog trimming unreferenced translog failed", "failed to trim unreferenced translog translog"):
+        ensureOpen()
+        trimUnreferencedReaders()
+    finally held.close()
 
-  override def trimUnreferencedReaders(): Unit = ()
+  /** Trims the log by the deletion policy, as the class describes; does nothing once the translog is closed */
+  override def trimUnreferencedReaders(): Unit =
+    if tragic == null && !closed then
+      val safeCommit = context.deletionPolicy.getLocalCheckpointOfSafeCommit
+      val planned = state.synchronized:
+        val keepAbove = minSeqNoToKeep.fold(safeCommit)(s => math.min(safeCommit, s - 1))
+        if trimmedAbove.contains(keepAbove) then None else planTrim(keepAbove)
+      planned.foreach: plan =>
+        plan.reappended.foreach(f => await(f, "re-appending the global checkpoint before a trim"))
+        await(log.trimBefore(plan.target), s"trimming the translog before ${plan.target}", breaks = false)
+        if !plan.heldBack then state.synchronized { trimmedAbove = Some(plan.keepAbove) }
 
+  /** Under `state`: where to trim to keep the operations above `keepAbove`. Drops what goes from the `OpIndex` and the
+    * read window, and re-appends the newest global-checkpoint record if the trim passes it. `None` if nothing goes
+    */
+  private def planTrim(keepAbove: Long): Option[Trim] =
+    val index = loaded()
+    val end = log.end
+    val wanted = index.firstPositionAbove(keepAbove).fold(end)(Ordering[LogPosition].min(_, end))
+    val oldestSnapshot = openSnapshots.valuesIterator.minOption
+    val heldBack = oldestSnapshot.exists(Ordering[LogPosition].lt(_, wanted))
+    val target = if heldBack then oldestSnapshot.get else wanted
+    if Ordering[LogPosition].lteq(target, log.start) then
+      if !heldBack then trimmedAbove = Some(keepAbove)
+      None
+    else
+      index.trimmedBefore(target)
+      val gone = window.headMap(target)
+      gone.values.forEach(bytes => windowBytes -= bytes.length)
+      gone.clear()
+      val newestSync = (syncedThrough ++ openSync.map(_._1)).maxOption
+      val reappended = Option.when(newestSync.forall(Ordering[LogPosition].lt(_, target))):
+        enqueueSync(lastSyncedGlobalCheckpoint)
+      Some(Trim(target, keepAbove, heldBack, reappended))
+
+  /** As `RemoteFsTranslog`'s: the operations from `seqNo` on are kept, and the value never goes backwards */
   override def setMinSeqNoToKeep(seqNo: Long): Unit = state.synchronized:
-    minSeqNoToKeep = seqNo
+    minSeqNoToKeep.filter(seqNo < _).foreach: current =>
+      throw new IllegalArgumentException(
+        s"$shardId min seq number required can't go backwards: current [$current] new [$seqNo]")
+    minSeqNoToKeep = Some(seqNo)
 
   /** Nothing to do in Aspen: the index's store owns the log */
   override def onDelete(): Unit = ()
@@ -556,6 +633,12 @@ object AspenTranslogManager:
     * trim marker)
     */
   private final case class Pending(position: LogPosition, seqNo: Option[Long], globalCheckpoint: Option[Long])
+
+  /** A trim to `target`, keeping the operations above `keepAbove` unless `heldBack` by a snapshot, once `reappended`,
+    * the copy of the newest global-checkpoint record, is durable
+    */
+  private final case class Trim(target: LogPosition, keepAbove: Long, heldBack: Boolean,
+                                reappended: Option[Future[Unit]])
 
   /** The first sequence number from `from` to `to` that `seqNos` (in order, all in range) lacks */
   private def firstMissing(seqNos: IndexedSeq[Long], from: Long, to: Long): Option[Long] =

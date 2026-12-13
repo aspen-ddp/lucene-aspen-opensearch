@@ -98,10 +98,9 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
       engine.flush(true, true)
       (5 until 8).foreach(i => fixture.index(engine, s"doc-$i"))
       val stats = engine.translogManager().getTranslogStats
-      // Trimming after a flush comes with retention: until then the committed ops stay in the log
-      stats.estimatedNumberOfOperations shouldBe 8
+      stats.estimatedNumberOfOperations shouldBe 3
       stats.getUncommittedOperations shouldBe 3
-      assert(stats.getUncommittedSizeInBytes > 0 && stats.getUncommittedSizeInBytes < stats.getTranslogSizeInBytes)
+      stats.getUncommittedSizeInBytes shouldBe stats.getTranslogSizeInBytes
       engine.translogManager().getMaxSeqNo shouldBe 7
 
   atest("async durability syncs on syncTranslog"):

@@ -80,10 +80,10 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   waiting for durability, marks sequence numbers persisted, replays and snapshots by sequence number from an
   in-memory index of the retained log, writes trim markers and a global-checkpoint record per sync as records of its
   own, and trims by OpenSearch's deletion policy (`AspenLog.trimBefore`). `Translog.Location` is the log position
-  (generation = segment, location = offset); rolling a generation does nothing. Both durability modes keep OpenSearch's
-  semantics.
+  (generation = segment, location = offset); rolling a generation only syncs and trims. Both durability modes keep
+  OpenSearch's semantics.
 - **Implemented in `AspenTranslogManager`:** adding, syncing, persisted sequence numbers, reads by location, stats,
-  recovery, snapshots and trim markers.
+  recovery, snapshots, trim markers and retention.
   - *Binding.* The `AspenLog` is created with the manager, which touches nothing in Aspen; the log binds, and an
     in-memory index of its retained operations (`OpIndex`: position, sequence number, term and size of each op, and
     the trim markers) is loaded by one scan, on the first call that needs them, once the engine's `IndexWriter` holds
@@ -131,14 +131,28 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     when this manager added or loaded it. `shouldPeriodicallyFlush` follows `InternalTranslogManager`: the bytes above
     the last commit's local checkpoint reach the threshold, and a new commit would cover more (the processed
     checkpoint is past the last commit's) or all of them. `getTranslogGeneration` is the segment of the last write.
+  - *Retention.* `trimUnreferencedReaders` (after each flush's commit and each sync, from the engine) and
+    `trimUnreferencedTranslogFiles` (after recovery; failures go to the event listener as in
+    `InternalTranslogManager`) trim the log before the first op, in log order, above
+    `min(safe commit's local checkpoint, setMinSeqNoToKeep's value - 1)`, or to the log's end if there is none.
+    `setMinSeqNoToKeep` keeps the ops from its value on and never goes backwards, as in `RemoteFsTranslog` (the 12-13
+    spec says "above the value"; OpenSearch's callers pass the first sequence number still needed). The target is
+    lowered to the first position of any open snapshot. If it passes the newest global-checkpoint record, that value
+    is re-appended (at the current term) and waited for first, so the provider's tail read always finds one. Trim
+    markers are never re-appended: a marker covers only ops before itself, so once the log is trimmed past it no
+    retained op matches it. `OpIndex` and the read window drop what goes before `AspenLog.trimBefore` runs, so a
+    snapshot opened meanwhile never reads it; a trim whose target has not moved since the last one writes nothing.
+    A failed or timed-out trim is not tragic (the log keeps the records and the next trim retries), unlike the
+    re-append, whose failure breaks the log as a sync's does. Retention by size and age is not applied (see the 12-13
+    spec, "Retention").
+  - *Rolling.* `rollTranslogGeneration` syncs (without telling the event listener) and trims, as
+    `Translog.rollGeneration` syncs: the flush that calls it before committing then commits with a fresh last synced
+    global checkpoint, so the commit is the safe one at once and the trim after it frees what it covers.
+    `shouldRollTranslogGeneration` is always false.
   - *Locks.* A fair semaphore gates syncs (`drainSync` takes every permit); a completion lock serializes durable
     records' processing, and the persisted-sequence-number consumer is called under it; a state lock guards the
     manager's fields, never held across a call into OpenSearch. They are taken in that order. `add` holds the
     engine's read lock, as `Translog.add` does.
-- **Planned in `AspenTranslogManager`:** retention (`trimUnreferencedReaders`, `trimUnreferencedTranslogFiles`,
-  `setMinSeqNoToKeep`), never trimming past an open snapshot's first position, and re-appending trim markers and the
-  newest global-checkpoint record before trimming past them. This is Task 11 of
-  `docs/superpowers/plans/2026-12-13-translog-provider.md`. Until then the log keeps every operation.
 - The log is fenced by the shard's `write.lock`, which the engine's `IndexWriter` holds; a primary that was taken over
   can append nothing, and its successor replays every operation it acknowledged.
 - No work-arounds: no reflection and no local translog files, through the fork's translog provider.

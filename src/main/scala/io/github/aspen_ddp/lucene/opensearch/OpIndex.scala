@@ -15,8 +15,9 @@ final class OpIndex:
   private val trims = mutable.ArrayBuffer.empty[(TrimRecord, LogPosition)]
   private var totalBytes = 0L
   private var max = SequenceNumbers.NO_OPS_PERFORMED
-  /** `opsAbove` answers by sequence number, kept up to date as ops are added. The callers ask about one or two
-    * values at a time (the safe commit's local checkpoint, the last commit's), each changing only on a flush
+  /** `opsAbove` answers by sequence number, kept up to date as ops are added and dropped on a trim. The callers ask
+    * about one or two values at a time (the safe commit's local checkpoint, the last commit's), each changing only on
+    * a flush
     */
   private val above = mutable.LinkedHashMap.empty[Long, Totals]
 
@@ -53,6 +54,27 @@ final class OpIndex:
       t
     })
     (totals.count, totals.bytes)
+
+  /** The position of the first operation, in log order, with a sequence number above `seqNo`: every operation before
+    * it is at or below `seqNo`
+    */
+  def firstPositionAbove(seqNo: Long): Option[LogPosition] =
+    val it = ops.entrySet.iterator
+    var found = Option.empty[LogPosition]
+    while found.isEmpty && it.hasNext do
+      val entry = it.next()
+      if entry.getValue.seqNo > seqNo then found = Some(entry.getKey)
+    found
+
+  /** Forgets the operations and trim markers before `p`, the log having been trimmed there */
+  def trimmedBefore(p: LogPosition): Unit =
+    val gone = ops.headMap(p)
+    gone.values.forEach(e => totalBytes -= e.size)
+    gone.clear()
+    trims.filterInPlace((_, at) => Ordering[LogPosition].gteq(at, p))
+    max = SequenceNumbers.NO_OPS_PERFORMED
+    ops.values.forEach(e => max = math.max(max, e.seqNo))
+    above.clear()
 
   /** The highest sequence number of the retained operations, `NO_OPS_PERFORMED` if there are none */
   def maxSeqNo: Long = max
