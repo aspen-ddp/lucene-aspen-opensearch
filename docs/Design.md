@@ -69,6 +69,13 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
   taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until items 2 and
   3, the plugin refuses replicas and resize for these indices.
+- **Implemented:** `AspenTranslogProvider`'s shard-level calls. It finds the `AspenDirectory` under the store's
+  wrappers (any other store fails, naming `index.aspen.enabled`). `readLastSyncedGlobalCheckpoint` reads the tail of
+  the read-only view segment by segment, from the last segment in which a record starts back towards the start,
+  stopping at the first that holds a global-checkpoint record; a missing log, another history or no such record fails
+  `TranslogCorruptedException` (source `aspen log translog of <index>`). `createNewHistory` fails
+  `LockObtainFailedException` at once while a crashed writer's lease holds `write.lock`. `newTranslogManager` is still
+  planned (with `AspenTranslogManager`).
 - `AspenTranslogManager` implements OpenSearch's `TranslogManager` over one `AspenLog` named `translog`, whose history
   id is the translog UUID. It keeps no local files: it adds operations without waiting (`AspenLog.enqueue`), syncs by
   waiting for durability, marks sequence numbers persisted, replays and snapshots by sequence number from an
