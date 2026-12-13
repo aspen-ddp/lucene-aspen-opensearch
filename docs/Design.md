@@ -70,10 +70,15 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   3, the plugin refuses replicas and resize for these indices.
 - **Implemented:** `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and
   `Final`: an index never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an
-  `AspenTranslogProvider` when it is true. The setting's own validator refuses, until items 2 and 3 lift them,
-  `index.number_of_replicas` above 0 (`index.aspen.enabled requires index.number_of_replicas = 0: replicas of Aspen
-  indices are not supported yet`) and a resize source, that is shrink, split or clone (`an index.aspen.enabled index
-  cannot be the target of shrink, split or clone yet`). Combining it with remote translog, segment replication,
+  `AspenTranslogProvider` when it is true. Until items 2 and 3 lift them, two refusals apply, at different places. The
+  setting's own validator, run on the request's settings, refuses `index.number_of_replicas` above 0 (`index.aspen.enabled
+  requires index.number_of_replicas = 0: replicas of Aspen indices are not supported yet`) and an enabled
+  `index.auto_expand_replicas` (any value but `false`, since auto-expansion raises the replica count in cluster state
+  without running validators). The shrink, split and clone refusal is in `onIndexModule`: `index.resize.source.uuid` is
+  added to the target's settings after the request's settings are validated, so no validator sees it, but
+  `MetadataCreateIndexService` creates a temporary `IndexService` from the final settings before it publishes the index
+  and `IndicesService` calls `onIndexModule` for it, so the resize request fails with `an index.aspen.enabled index
+  cannot be the target of shrink, split or clone yet`. Combining it with remote translog, segment replication,
   pluggable data formats or an ingestion source is refused by OpenSearch's `EngineConfigFactory`, not by the plugin.
 - **Implemented:** `AspenTranslogProvider`'s shard-level calls. It finds the `AspenDirectory` under the store's
   wrappers (any other store fails, naming `index.aspen.enabled`). `readLastSyncedGlobalCheckpoint` reads the tail of

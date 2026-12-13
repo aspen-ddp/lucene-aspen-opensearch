@@ -1,7 +1,10 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import org.opensearch.common.settings.{IndexScopedSettings, Setting, Settings}
-import org.opensearch.index.IndexSettings
+import org.opensearch.index.{IndexModule, IndexSettings}
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver
+import org.opensearch.common.util.concurrent.ThreadContext
+import org.opensearch.index.engine.{EngineConfigFactory, InternalEngineFactory}
 import org.opensearch.test.IndexSettingsModule
 import org.opensearch.core.index.Index
 import org.scalatest.funsuite.AnyFunSuite
@@ -29,10 +32,30 @@ class AspenEnginePluginSuite extends AnyFunSuite:
     assert(e.getMessage ==
       "index.aspen.enabled requires index.number_of_replicas = 0: replicas of Aspen indices are not supported yet")
 
-  test("Enabled refuses a resize source"):
-    val e = intercept[IllegalArgumentException](
-      AspenEnginePlugin.Enabled.get(settings(true, 0, Settings.builder().put("index.resize.source.uuid", "x").build())))
-    assert(e.getMessage == "an index.aspen.enabled index cannot be the target of shrink, split or clone yet")
+  private def indexModule(s: Settings): IndexModule =
+    val is = indexSettings(s)
+    new IndexModule(is, null, new InternalEngineFactory, new EngineConfigFactory(is), java.util.Collections.emptyMap(),
+      () => true, new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)), java.util.Collections.emptyMap())
+
+  test("onIndexModule refuses a resize source, as index creation reaches it for shrink, split and clone"):
+    val resize = Settings.builder().put("index.resize.source.uuid", "x").put("index.resize.source.name", "src").build()
+    val e = intercept[IllegalArgumentException](plugin.onIndexModule(indexModule(settings(true, 0, resize))))
+    assert(e.getMessage == AspenEnginePlugin.ResizeMessage)
+
+  test("onIndexModule accepts an Aspen index that is not a resize target, and a resize of a non-Aspen index"):
+    plugin.onIndexModule(indexModule(settings(true, 0)))
+    val resize = Settings.builder().put("index.resize.source.uuid", "x").build()
+    plugin.onIndexModule(indexModule(settings(false, 0, resize)))
+
+  test("Enabled refuses auto-expanded replicas"):
+    for value <- Seq("0-all", "0-1", "1-3") do
+      val e = intercept[IllegalArgumentException](
+        AspenEnginePlugin.Enabled.get(settings(true, 0, Settings.builder().put("index.auto_expand_replicas", value).build())))
+      assert(e.getMessage == AspenEnginePlugin.AutoExpandMessage)
+
+  test("Enabled accepts auto_expand_replicas false"):
+    val s = settings(true, 0, Settings.builder().put("index.auto_expand_replicas", "false").build())
+    assert(AspenEnginePlugin.Enabled.get(s) == true)
 
   test("Enabled is index-scoped and final"):
     assert(AspenEnginePlugin.Enabled.hasIndexScope)
