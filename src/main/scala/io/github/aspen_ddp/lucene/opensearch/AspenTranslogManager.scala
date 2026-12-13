@@ -72,8 +72,10 @@ import scala.util.{Failure, Success, Try}
   *
   * '''Failure.''' A failed batch breaks the log, and a sync that times out is treated alike: the cause becomes the
   * tragic exception, thrown as is by the call that met it; every later call throws `AlreadyClosedException` with it as
-  * the cause, so the engine fails the shard. A failed or timed-out trim breaks nothing: the log keeps the
-  * records, and the next trim tries again.
+  * the cause, so the engine fails the shard. A failed or timed-out trim does not break the log, which keeps the
+  * records, but fails the engine as in `InternalTranslogManager`: through the event listener from
+  * `trimUnreferencedTranslogFiles` and `rollTranslogGeneration`, and thrown to the engine from
+  * `trimUnreferencedReaders`.
   *
   * @param readWindowBytes how many bytes of the most recently added operations are kept for `readOperation`
   */

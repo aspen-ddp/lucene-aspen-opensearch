@@ -1,6 +1,7 @@
 # Pluggable translog provider in OpenSearch, and the Aspen translog over it: design
 
-Date: 2026-12-13. Todo item 1. Status: designed, not built.
+Date: 2026-12-13. Was Todo item 1 (since removed from `Todo.txt`; the item numbers below are the renumbered ones).
+Status: implemented; `docs/Design.md` describes it as built.
 
 This spec revises `2026-12-12-opensearch-translog-design.md` (the "12-12 spec"). That spec built the Aspen translog
 against stock OpenSearch 3.10.1, working around the internals OpenSearch keeps from plugins. The project now targets a
@@ -48,11 +49,11 @@ package-private.
 
 ## Non-goals
 
-- The store plugin that gives each shard an `AspenDirectory` in a running cluster (Todo item 2). Tests here are at the
+- The store plugin that gives each shard an `AspenDirectory` in a running cluster (Todo item 1). Tests here are at the
   engine level.
-- Replicas and promotion (Todo item 3), including how segment replication's replica engine and its translog relate
+- Replicas and promotion (Todo item 2), including how segment replication's replica engine and its translog relate
   to the provider. Its OpenSearch change ("a store shared with the primary") gets its own spec.
-- Faster failover (Todo item 4).
+- Faster failover (Todo item 3).
 - Moving OpenSearch's remote translog onto the provider. Its shard-level steps (downloading the remote translog before
   recovery, sealing the remote fence) stay where they are. The provider is shaped so they could move there later.
 - `TruncateTranslogAction` (the offline `opensearch-shard remove-corrupted-data` tool), which repairs local translog
@@ -88,7 +89,7 @@ Chosen by the user in the conversation that led here:
 
 - **Fork over stock OpenSearch.** On stock OpenSearch the translog works with reflection and a scratch local
   translog (written by the store plugin's directory factory, since nothing later is early enough). Copy-free replicas
-  (item 3) cannot be built cleanly on stock OpenSearch at all. The user chose the fork, to build as cleanly as
+  (item 2) cannot be built cleanly on stock OpenSearch at all. The user chose the fork, to build as cleanly as
   possible.
 - **A. One translog provider extension point (chosen).** A single new `EnginePlugin` hook returning a provider that
   creates the `TranslogManager`, reads the last synced global checkpoint, and starts a new history; every local-file
@@ -148,7 +149,7 @@ public interface TranslogProvider {
 - **Compatibility checks.** In this change a plugin provider is supported only for indices on `InternalEngine` with
   document replication and a local (non-remote) store and translog. `EngineConfigFactory` (or index creation, as fits
   OpenSearch's validation style) rejects a plugin provider combined with remote translog, segment replication,
-  pluggable data formats or an ingestion source, with a clear message. Item 3 lifts the segment-replication
+  pluggable data formats or an ingestion source, with a clear message. Item 2 lifts the segment-replication
   restriction when it designs replicas.
 
 ### Call sites routed through the provider
@@ -157,9 +158,12 @@ public interface TranslogProvider {
   passing the consumer. The method stays protected and overridable (`IngestionEngine` overrides it).
 - `Store.trimUnsafeCommits(Path translogPath)` becomes `trimUnsafeCommits(long lastSyncedGlobalCheckpoint)` (the
   store no longer reads translog files); `InternalEngine` reads the value from the provider, using the last commit's
-  translog UUID, and passes it. `SafeBootstrapCommitter.discoverAndTrimUnsafeCommits` likewise takes the checkpoint
-  instead of the translog path, read through `engineConfig.getTranslogProvider()`; its implementations in the
-  repository (`sandbox/plugins/analytics-backend-lucene`'s `LuceneCommitter`) and tests are updated.
+  translog UUID, and passes it. `SafeBootstrapCommitter.discoverAndTrimUnsafeCommits` likewise no longer takes the
+  translog path: it becomes `discoverAndTrimUnsafeCommits(Store, CheckedFunction<String, Long, IOException>)`, the
+  function mapping a translog UUID to its last synced global checkpoint, read on demand through
+  `engineConfig.getTranslogProvider()` (an implementation with no commit to select never reads it); its
+  implementations in the repository (`sandbox/plugins/analytics-backend-lucene`'s `LuceneCommitter`) and tests are
+  updated.
 - `IndexShard.loadGlobalCheckpointToReplicationTracker`, `IndexShard.recoverLocallyUpToGlobalCheckpoint` and the
   verification in `PeerRecoveryTargetService` call `readLastSyncedGlobalCheckpoint`.
 - Every `Translog.createEmptyTranslog` call in `StoreRecovery`, `RecoveryTarget.cleanFiles` and `IndexShard` calls
@@ -220,13 +224,13 @@ Made there as general library features, following its `CLAUDE.md`, with its test
 
 - An `EnginePlugin` whose `getTranslogProvider(indexSettings)` returns `AspenTranslogProvider` when a boolean index
   setting (name the builder's, e.g. `index.aspen.enabled`) is true; it registers the setting. No engine factory: the
-  engine is OpenSearch's `InternalEngine`. Item 2 hangs the store on the same setting, so store and translog are always
+  engine is OpenSearch's `InternalEngine`. Item 1 hangs the store on the same setting, so store and translog are always
   used together.
 - The setting is index-scoped and final (`Property.Final`): an index never switches translog storage.
-- **Until items 2 and 3 define them, the plugin refuses** (its own index-settings validation, with messages naming the
+- **Until items 1 and 2 define them, the plugin refuses** (its own index-settings validation, with messages naming the
   item that will lift each): `number_of_replicas` above 0 (a document-replication replica would need its own Aspen
-  index and log, or item 3's shared-index replicas; neither exists yet), and resize (shrink, split, clone), which
-  recovers by copying another shard's files. Snapshot restore and peer recovery into an Aspen store are item 2's.
+  index and log, or item 2's shared-index replicas; neither exists yet), and resize (shrink, split, clone), which
+  recovers by copying another shard's files. Snapshot restore and peer recovery into an Aspen store are item 1's.
 - **Durability:** both `index.translog.durability` modes are supported with OpenSearch's own semantics. `request`
   acknowledges after `ensureTranslogSynced`, so after the batch is durable in Aspen; `async` acknowledges before, and
   the periodic `syncTranslog` (every `index.translog.sync_interval`) makes batches durable, so a crash loses what
@@ -304,7 +308,8 @@ interfere with a writer.
 
 - This project: `docs/Design.md` (fork, provider, translog as built; work-arounds removed), `CLAUDE.md` (targets the
   fork's `lucene-on-aspen` branch and 3.11.0-SNAPSHOT, Lucene 10.6.1, publishing OpenSearch locally), `Todo.txt`
-  (item 1 rewritten to this spec; item 6 becomes proposing the fork's changes upstream rather than designing them).
+  (item 1 rewritten to this spec, since done and removed; item 6, now 5, becomes proposing the fork's changes
+  upstream rather than designing them).
 - lucene-aspen: its `docs/Design.md` for the read-only view and the Lucene version.
 - The 12-12 spec gets a line at its top pointing here.
 

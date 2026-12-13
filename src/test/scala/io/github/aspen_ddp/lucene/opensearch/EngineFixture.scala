@@ -21,6 +21,7 @@ import org.opensearch.index.mapper.{IdFieldMapper, ParseContext, ParsedDocument,
   SourceFieldMapper, Uid, VersionFieldMapper}
 import org.opensearch.index.seqno.{RetentionLeases, SequenceNumbers}
 import org.opensearch.index.translog.Translog
+import org.opensearch.index.translog.listener.TranslogEventListener
 import org.opensearch.threadpool.ThreadPool
 
 import java.util.Collections
@@ -79,9 +80,12 @@ final class EngineFixture(dir: AspenDirectory, threadPool: ThreadPool, durabilit
       .translogProvider(provider)
       .build()
 
-  /** Opens an engine on the shard and recovers it from its translog, as `EngineTestCase.createEngine` does */
-  def openEngine(): InternalEngine =
-    val engine = new InternalEngine(config)
+  /** Opens an engine on the shard and recovers it from its translog, as `EngineTestCase.createEngine` does
+    *
+    * @param listener told of translog events after the engine's own listener
+    */
+  def openEngine(listener: TranslogEventListener = TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER): InternalEngine =
+    val engine = new InternalEngine(config, listener)
     val handler = new TranslogHandler(EngineFixture.XContentRegistry, shard.indexSettings, engine)
     engine.translogManager().recoverFromTranslog(handler, engine.getProcessedLocalCheckpoint, Long.MaxValue)
     engine

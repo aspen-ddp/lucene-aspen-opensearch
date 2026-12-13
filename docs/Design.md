@@ -5,9 +5,11 @@ translog in Aspen through lucene-aspen. It is kept up to date with the code (see
 yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** the translog is being built (see "The translog" for what is implemented); it is specified in
-`docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising `2026-12-12-opensearch-translog-design.md`.
-The store plugin, copy-free replicas and fast failover are outlined below and in `Todo.txt`.
+**Status:** the translog is implemented: the fork's translog provider, `AspenEnginePlugin`, `AspenTranslogProvider`
+and `AspenTranslogManager`, tested at the engine level on an in-memory Aspen system, crash and takeover included. It
+was specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising
+`2026-12-12-opensearch-translog-design.md`. The store plugin, copy-free replicas and fast failover are planned, outlined
+below and in `Todo.txt` (items 1 to 3).
 
 ## What it is
 
@@ -34,7 +36,7 @@ How lucene-aspen's parts map onto OpenSearch's:
 
 | OpenSearch | Route B |
 |---|---|
-| local translog, or remote translog in an object store | `AspenTranslogManager` over an `AspenLog` (planned) |
+| local translog, or remote translog in an object store | `AspenTranslogManager` over an `AspenLog` |
 | shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard on a shared Aspen index (planned) |
 | segment replication: replicas copy each refresh's new files | replicas open each published refresh in place through `AspenNrtReaderManager`, at the primary's refresh cadence (about a second), without committing that often (planned) |
 | hot tier (local disk) | lucene-aspen's mirror mode: a local copy of each commit read through `MMapDirectory` |
@@ -49,38 +51,38 @@ Route B needs seams OpenSearch keeps from plugins: on stock OpenSearch the trans
 local translog file, and copy-free replicas could not be built cleanly at all. Changes to OpenSearch are made on its
 branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
 OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
-item 6). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+item 5). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
 
-- **Translog provider (planned):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates a
-  shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint, and
-  starts a new history. Every place OpenSearch read or created local translog files goes through it; OpenSearch's own
-  behaviour is the default provider. Plugin providers are allowed only for document-replication `InternalEngine`
-  indices on a local store until item 3.
-- **A store shared with the primary (planned, item 3):** a replica mode in which replicas neither commit nor copy files.
+- **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
+  a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,
+  and starts a new history. Every place OpenSearch read or created local translog files goes through it; OpenSearch's
+  own behaviour is the default provider. Plugin providers are allowed only for document-replication `InternalEngine`
+  indices on a local store until item 2.
+- **A store shared with the primary (planned, item 2):** a replica mode in which replicas neither commit nor copy files.
   Needs its own spec.
 
-## The translog (partly implemented)
+## The translog (implemented)
 
 Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In short:
 
 - The engine is OpenSearch's own `InternalEngine`. `AspenEnginePlugin` returns an `AspenTranslogProvider` when the final
   index setting enabling Aspen is set; the provider creates an `AspenTranslogManager` for the shard's `AspenDirectory`,
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
-  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until items 2 and
-  3, the plugin refuses replicas and resize for these indices.
-- **Implemented:** `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and
-  `Final`: an index never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an
-  `AspenTranslogProvider` when it is true. Until items 2 and 3 lift them, two refusals apply, at different places. The
-  setting's own validator, run on the request's settings, refuses `index.number_of_replicas` above 0 (`index.aspen.enabled
-  requires index.number_of_replicas = 0: replicas of Aspen indices are not supported yet`) and an enabled
+  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until items 1 and
+  2, the plugin refuses replicas and resize for these indices.
+- `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and `Final`: an index
+  never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an `AspenTranslogProvider` when
+  it is true. Until items 1 and 2 lift them, two refusals apply, at different places. The setting's own validator, run
+  on the request's settings, refuses `index.number_of_replicas` above 0 (`index.aspen.enabled requires
+  index.number_of_replicas = 0: replicas of Aspen indices are not supported yet`) and an enabled
   `index.auto_expand_replicas` (any value but `false`, since auto-expansion raises the replica count in cluster state
   without running validators). The shrink, split and clone refusal is in `onIndexModule`: `index.resize.source.uuid` is
   added to the target's settings after the request's settings are validated, so no validator sees it, but
   `MetadataCreateIndexService` creates a temporary `IndexService` from the final settings before it publishes the index
   and `IndicesService` calls `onIndexModule` for it, so the resize request fails with `an index.aspen.enabled index
-  cannot be the target of shrink, split or clone yet`. Combining it with remote translog, segment replication,
-  pluggable data formats or an ingestion source is refused by OpenSearch's `EngineConfigFactory`, not by the plugin.
-- **Implemented:** `AspenTranslogProvider`'s shard-level calls. It finds the `AspenDirectory` under the store's
+  cannot be the target of shrink, split or clone yet`. Combining it with remote translog, segment replication, pluggable
+  data formats or an ingestion source is refused by OpenSearch's `EngineConfigFactory`, not by the plugin.
+- `AspenTranslogProvider`'s shard-level calls. It finds the `AspenDirectory` under the store's
   wrappers (any other store fails, naming `index.aspen.enabled`). `readLastSyncedGlobalCheckpoint` reads the tail of
   the read-only view segment by segment, from the last segment in which a record starts back towards the start,
   stopping at the first that holds a global-checkpoint record; a missing log, another history or no such record fails
@@ -94,8 +96,11 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   own, and trims by OpenSearch's deletion policy (`AspenLog.trimBefore`). `Translog.Location` is the log position
   (generation = segment, location = offset); rolling a generation only syncs and trims. Both durability modes keep
   OpenSearch's semantics.
-- **Implemented in `AspenTranslogManager`:** adding, syncing, persisted sequence numbers, reads by location, stats,
-  recovery, snapshots, trim markers and retention.
+- *Records, format version 1.* Each log record is byte 0 the format version (1), byte 1 the type, then a body written
+  with OpenSearch's stream output: an op (type 1, `Translog.writeOperations` of the one op), a trim marker (type 2:
+  below-term, above-seqNo, and the position it applies before), a global checkpoint (type 3: the checkpoint and the
+  primary term) or a chunk of an oversized op (type 4, below). An unknown version or type fails reading.
+- `AspenTranslogManager` in detail:
   - *Binding.* The `AspenLog` is created with the manager, which touches nothing in Aspen; the log binds, and an
     in-memory index of its retained operations (`OpIndex`: position, sequence number, term and size of each op, and
     the trim markers) is loaded by one scan, on the first call that needs them, once the engine's `IndexWriter` holds
@@ -134,8 +139,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     consumer throwing) is tragic too, as those records would never be reported. A read that times out waiting for an
     op to become durable is tragic as well, for the same reason as a sync.
   - *Reads.* `readOperation` reads from a window of the most recently added records (by bytes), else from the log
-    from its position (putting a chunked op back together), waiting first if the op is not yet durable; a position before the start or a non-op record is
-    `null`.
+    from its position (putting a chunked op back together), waiting first if the op is not yet durable; a position
+    before the start or a non-op record is `null`.
   - *Snapshots.* `recoverFromTranslog`, `restoreLocalHistoryFromTranslog` and `newChangesSnapshot` share one snapshot.
     Under the state lock it takes from `OpIndex` the winning op of each sequence number in range, as `Translog`'s
     snapshots resolve them: ops a trim marker covers are dropped, then the op of the highest primary term wins, and
@@ -170,9 +175,11 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     markers are never re-appended: a marker covers only ops before itself, so once the log is trimmed past it no
     retained op matches it. `OpIndex` and the read window drop what goes before `AspenLog.trimBefore` runs, so a
     snapshot opened meanwhile never reads it; a trim whose target has not moved since the last one writes nothing.
-    A failed or timed-out trim is not tragic (the log keeps the records and the next trim retries), unlike the
-    re-append, whose failure breaks the log as a sync's does. Retention by size and age is not applied (see the 12-13
-    spec, "Retention").
+    A failed or timed-out trim does not break the log (it keeps the records), but it is not swallowed either: from
+    `trimUnreferencedTranslogFiles` and `rollTranslogGeneration` it goes to the event listener's `onFailure`, which
+    fails the engine, as in `InternalTranslogManager`; from `trimUnreferencedReaders` it is thrown to the engine, which
+    fails the flush or sync that called it. The re-append's failure breaks the log, as a sync's does. Retention by
+    size and age is not applied (see the 12-13 spec, "Retention").
   - *Rolling.* `rollTranslogGeneration` syncs (without telling the event listener) and trims, as
     `Translog.rollGeneration` syncs: the flush that calls it before committing then commits with a fresh last synced
     global checkpoint, so the commit is the safe one at once and the trim after it frees what it covers.
@@ -182,7 +189,13 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     manager's fields, never held across a call into OpenSearch. They are taken in that order. `add` holds the
     engine's read lock, as `Translog.add` does.
 - The log is fenced by the shard's `write.lock`, which the engine's `IndexWriter` holds; a primary that was taken over
-  can append nothing, and its successor replays every operation it acknowledged.
+  can append nothing, and its successor replays every operation it acknowledged. `AspenEngineCrashSuite` checks this
+  on two directories over one index: an engine indexing from 8 threads, flushed once, stops renewing its lease
+  without closing; once the lease expires an engine on the other directory recovers every acknowledged operation
+  (with `Durability.ASYNC`, every one synced), its persisted local checkpoint at the max sequence number and the old
+  engine's last synced global checkpoint. The old engine's next append fails `WriterFenced`, which becomes its
+  translog's tragic exception, reaches the event listener and fails the engine, so it cannot flush; the new engine
+  sees none of it.
 - No work-arounds: no reflection and no local translog files, through the fork's translog provider.
 
 ## The store plugin (planned)
@@ -190,13 +203,13 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
 An `IndexStorePlugin` whose directory factory returns an `AspenDirectory` per shard, enabled by the same index setting
 as the engine; one `AspenClient` per node from node settings; a fixed mapping from shard (index UUID, shard number) to
 Aspen index, created at the shard's first allocation and deleted with the OpenSearch index. Relocation and restarts
-reopen the index and replay the translog instead of copying files. See `Todo.txt` item 2.
+reopen the index and replay the translog instead of copying files. See `Todo.txt` item 1.
 
 ## Copy-free replicas and promotion (planned)
 
 Replica shards open the primary's index read-only through `AspenNrtReaderManager`; the primary publishes each refresh
 with `AspenNrtPublisher`. Promotion takes `write.lock` on the replica's own directory, replays the translog from the
-last commit's position and switches engines. Needs a spec first. See `Todo.txt` items 3 and 4.
+last commit's position and switches engines. Needs a spec first. See `Todo.txt` items 2 and 3.
 
 ## Constraints
 
@@ -226,7 +239,7 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 - **Takeover reads the retained translog.** A new primary reads every operation after the last commit's local
   checkpoint from Aspen, so failover time grows with what was indexed since the last flush
   (`index.translog.flush_threshold_size`, 512 MiB by default).
-- **Failover waits for the lease** until `Todo.txt` item 4 lands: a crashed primary's `write.lock` can be taken only
+- **Failover waits for the lease** until `Todo.txt` item 3 lands: a crashed primary's `write.lock` can be taken only
   once its lease expires (30 s by default).
 - **Oversized operations are chunked, not atomic.** An operation larger than `AspenLog`'s record limit (16 MiB by
   default) is split across several records, which may commit in separate Aspen transactions; a writer that breaks
@@ -235,5 +248,5 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 
 ## Open work
 
-See `Todo.txt`, in priority order: the translog (plan 2), the store plugin, copy-free replicas and promotion, failover
-in seconds, caches and prewarming, and upstream OpenSearch changes. Each item lists what it needs from lucene-aspen.
+See `Todo.txt`, in priority order: the store plugin, copy-free replicas and promotion, failover in seconds, caches and
+prewarming, and upstream OpenSearch changes. Each item lists what it needs from lucene-aspen.

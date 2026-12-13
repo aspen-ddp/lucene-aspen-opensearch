@@ -45,8 +45,8 @@ same change. A part that is designed but not yet built is marked as planned ther
   installs it into a copy of the fork's local distribution, starts a node and checks the plugin loads without jar hell.
   Rerun both after any dependency bump (a new clash needs a shade rule: see `build.sbt`)
 - Publish steps: `sbt publishLocal` in `../aspen` and `../lucene-aspen`; in `../OpenSearch` (branch `lucene-on-aspen`)
-  `JAVA_HOME=<a JDK 21 with javac> ./gradlew publishToMavenLocal localDistro`. JDK 25 here has no javac, so Gradle
-  refuses it as a toolchain
+  `JAVA_HOME=<a JDK 21 with javac> ./gradlew publishToMavenLocal localDistro`. Its sandbox modules (which the fork's
+  change also touches) build only with `-Dsandbox.enabled=true` under `JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64`
 
 ## Development Rules
 - Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability

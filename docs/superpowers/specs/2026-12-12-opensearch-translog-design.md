@@ -1,9 +1,10 @@
 # OpenSearch translog over AspenLog: design
 
-Date: 2026-12-12. Todo item 1. Status: designed, not built. **Revised by
-`2026-12-13-translog-provider-design.md`**: the project now targets a fork of OpenSearch, which gains a translog
-provider extension point, replacing this spec's engine subclass, reflection and scratch translog. Where they differ,
-that spec is current; this one's description of `AspenTranslogManager` still applies except where it says otherwise.
+Date: 2026-12-12. Was Todo item 1 (since removed; item numbers below are the renumbered ones). Status: built as
+revised. **Revised by `2026-12-13-translog-provider-design.md`**: the project now targets a fork of OpenSearch, which
+gains a translog provider extension point, replacing this spec's engine subclass, reflection and scratch translog.
+Where they differ, that spec is current; this one's description of `AspenTranslogManager` still applies except where it
+says otherwise.
 
 This spec was split from lucene-aspen's `docs/superpowers/specs/2026-12-12-durable-translog-design.md`, which designed
 the core log and this OpenSearch translog together. The core log is built in lucene-aspen as `AspenLog`; this part,
@@ -26,10 +27,10 @@ fenced operation log stored in Aspen, so such a shard loses nothing it acknowled
 ## Non-goals
 
 - The rest of the copy-free route: the `IndexStorePlugin` that gives each shard an `AspenDirectory`, how a node gets
-  its `AspenClient` and maps a shard to an Aspen index (Todo item 2), the replica mode in which replicas read the
-  primary's index in place, and shard allocation and promotion across nodes (Todo item 3). This work is tested at the
+  its `AspenClient` and maps a shard to an Aspen index (Todo item 1), the replica mode in which replicas read the
+  primary's index in place, and shard allocation and promotion across nodes (Todo item 2). This work is tested at the
   engine level (below), not as a running cluster.
-- Faster writer failover (Todo item 4). A takeover still waits for `leaseExpiry`.
+- Faster writer failover (Todo item 3). A takeover still waits for `leaseExpiry`.
 - Trimming the log in the transaction that commits `segments_N`. Replay starts from a point the commit records, so an
   atomic trim adds nothing to correctness; trimming is a separate, later step.
 
@@ -195,7 +196,7 @@ Two places in OpenSearch assume its own translog:
 
 The plugin builds against stock OpenSearch 3.10.1. Changing OpenSearch upstream (a protected tracker accessor or a
 persisted-sequence-number consumer for `createTranslogManager`, and a translog-manager hook for the global
-checkpoint) is the right long-term solution, recorded in Todo item 6 together with the replica mode that route also
+checkpoint) is the right long-term solution, recorded in Todo item 5 together with the replica mode that route also
 needs from OpenSearch.
 
 ## Testing
