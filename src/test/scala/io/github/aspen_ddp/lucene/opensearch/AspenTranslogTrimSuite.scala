@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenLogReader, DirectoryOptions, LogOptions}
-import org.opensearch.index.engine.InternalEngine
+import org.opensearch.index.engine.{InternalEngine, NoOpEngine}
 import org.opensearch.index.translog.Translog
 import org.opensearch.threadpool.{TestThreadPool, ThreadPool}
 
@@ -135,3 +135,41 @@ class AspenTranslogTrimSuite extends AspenOpenSearchSuite:
       fixture.provider.readLastSyncedGlobalCheckpoint(fixture.shard.context, manager.getTranslogUUID) shouldBe 4
       syncer.join(30000)
       opSeqNos(dir) shouldBe empty
+
+  atest("a closed shard's NoOpEngine reads the stats and trims through the provider"):
+    onEngine: (dir, fixture, engine) =>
+      // Held back, so the closed shard has operations to trim
+      engine.translogManager().setMinSeqNoToKeep(0)
+      indexAndFlush(fixture, engine)
+      val uuid = engine.translogManager().getTranslogUUID
+      engine.close()
+      opSeqNos(dir) shouldBe (0L to 9L)
+      val noOp = new NoOpEngine(fixture.config)
+      try
+        val before = noOp.translogManager().getTranslogStats
+        before.estimatedNumberOfOperations shouldBe 10
+        before.getUncommittedOperations shouldBe 0
+        noOp.translogManager().trimUnreferencedTranslogFiles()
+        opSeqNos(dir) shouldBe empty
+        val after = noOp.translogManager().getTranslogStats
+        after.estimatedNumberOfOperations shouldBe 0
+        after.getTranslogSizeInBytes shouldBe 0
+        fixture.provider.readLastSyncedGlobalCheckpoint(fixture.shard.context, uuid) shouldBe 9
+        fixture.shard.translogFiles shouldBe empty
+      finally noOp.close()
+      // The shard opens again on the trimmed log
+      val reopened = fixture.openEngine()
+      try
+        reopened.getPersistedLocalCheckpoint shouldBe 9
+        reopened.translogManager().getLastSyncedGlobalCheckpoint shouldBe 9
+      finally reopened.close()
+
+  atest("readOperation of a trimmed location is null, for a realtime get to fall back to Lucene"):
+    onEngineWith(AspenTranslogProvider(readWindowBytes = 0)): (dir, fixture, engine) =>
+      val location = fixture.index(engine, "doc-0").getTranslogLocation
+      engine.translogManager().readOperation(location).seqNo shouldBe 0
+      (1 until 10).foreach(i => fixture.index(engine, s"doc-$i"))
+      fixture.globalCheckpoint.set(9)
+      engine.flush(true, true)
+      opSeqNos(dir) shouldBe empty
+      engine.translogManager().readOperation(location) shouldBe null

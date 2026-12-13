@@ -55,9 +55,13 @@ item 5). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
 
 - **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
   a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,
-  and starts a new history. Every place OpenSearch read or created local translog files goes through it; OpenSearch's
-  own behaviour is the default provider. Plugin providers are allowed only for document-replication `InternalEngine`
-  indices on a local store until item 2.
+  and starts a new history; for an engine that opens no translog manager of its own (`ReadOnlyEngine`, and the
+  `NoOpEngine` of a closed index) it also reads the translog's stats and trims it. Every place OpenSearch read or
+  created local translog files goes through it; OpenSearch's own behaviour is the default provider
+  (`LocalTranslogProvider`, which keeps the code those places ran). Plugin providers are allowed only for
+  document-replication `InternalEngine` indices on a local store until item 2, and not with a plugin's custom
+  `TranslogDeletionPolicyFactory`, which a plugin provider would ignore. `Store.trimUnsafeCommits(Path)` stays,
+  deprecated, beside the new `trimUnsafeCommits(long)`, so the public API stays compatible (`:server:japicmp`).
 - **A store shared with the primary (planned, item 2):** a replica mode in which replicas neither commit nor copy files.
   Needs its own spec.
 
@@ -74,14 +78,16 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an `AspenTranslogProvider` when
   it is true. Until items 1 and 2 lift them, two refusals apply, at different places. The setting's own validator, run
   on the request's settings, refuses `index.number_of_replicas` above 0 (`index.aspen.enabled requires
-  index.number_of_replicas = 0: replicas of Aspen indices are not supported yet`) and an enabled
+  index.number_of_replicas = 0: replicas of Aspen indices are not supported yet`); OpenSearch's default is 1, so an
+  index created without an explicit `index.number_of_replicas: 0` is refused too. It also refuses an enabled
   `index.auto_expand_replicas` (any value but `false`, since auto-expansion raises the replica count in cluster state
   without running validators). The shrink, split and clone refusal is in `onIndexModule`: `index.resize.source.uuid` is
   added to the target's settings after the request's settings are validated, so no validator sees it, but
   `MetadataCreateIndexService` creates a temporary `IndexService` from the final settings before it publishes the index
   and `IndicesService` calls `onIndexModule` for it, so the resize request fails with `an index.aspen.enabled index
   cannot be the target of shrink, split or clone yet`. Combining it with remote translog, segment replication, pluggable
-  data formats or an ingestion source is refused by OpenSearch's `EngineConfigFactory`, not by the plugin.
+  data formats, an ingestion source or a custom translog deletion policy is refused by OpenSearch's
+  `EngineConfigFactory`, not by the plugin.
 - `AspenTranslogProvider`'s shard-level calls. It finds the `AspenDirectory` under the store's
   wrappers (any other store fails, naming `index.aspen.enabled`). `readLastSyncedGlobalCheckpoint` reads the tail of
   the read-only view segment by segment, from the last segment in which a record starts back towards the start,
@@ -89,6 +95,16 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   `TranslogCorruptedException` (source `aspen log translog of <index>`). `createNewHistory` fails
   `LockObtainFailedException` at once while a crashed writer's lease holds `write.lock`. `newTranslogManager` creates
   an `AspenTranslogManager` with the provider's `LogOptions` and read window (16 MiB by default).
+- `AspenTranslogProvider` for read-only and closed shards. Closing an index opens a `NoOpEngine` on each shard, which
+  reads the translog's stats in its constructor and later trims it; other `ReadOnlyEngine`s read the stats too. Both
+  hold `write.lock`. `readTranslogStats` scans the read-only view (a missing log or another history fails
+  `TranslogCorruptedException`) and counts as the manager does (`OpIndex.stats`; ages count from the scan).
+  `trimUnreferencedTranslog` checks the history through the read-only view first, so a mismatch fails rather than
+  starting a new history, then binds an `AspenLog` under the engine's `write.lock` (a new instance per call: the
+  previous one is idle and dropped), scans it, and trims before the first op above the safe commit's local checkpoint
+  (for a closed index, every op), or to the end. If no global-checkpoint record follows the target, it first appends
+  one with the last synced value, so `readLastSyncedGlobalCheckpoint` still finds one. Tested in
+  `AspenTranslogTrimSuite` with OpenSearch's own `NoOpEngine` on the directory an engine closed, which then reopens.
 - `AspenTranslogManager` implements OpenSearch's `TranslogManager` over one `AspenLog` named `translog`, whose history
   id is the translog UUID. It keeps no local files: it adds operations without waiting (`AspenLog.enqueue`), syncs by
   waiting for durability, marks sequence numbers persisted, replays and snapshots by sequence number from an
@@ -125,13 +141,17 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   - *Syncing.* A sync enqueues a global-checkpoint record (the engine's global checkpoint and primary term) after the
     ops it covers and waits until it is durable: batches commit in order, so the ops are too. When a record becomes
     durable, the sequence numbers of the ops up to it are passed, in log order, to the engine's
-    persisted-sequence-number consumer, before the sync returns; a global-checkpoint record becomes the last synced
-    global checkpoint. `ensureTranslogSynced` writes nothing and returns `false` when a durable global-checkpoint record
+    persisted-sequence-number consumer, before the sync returns; a global-checkpoint record raises the last synced
+    global checkpoint (it never goes backwards, as a trim's re-appended copy can land after a newer record).
+    `ensureTranslogSynced` writes nothing and returns `false` when a durable global-checkpoint record
     already follows the locations, and joins a record already in flight when one follows them. `syncTranslog` writes
     one only when an op was added since the last durable one or the global checkpoint moved, which is also when
     `isTranslogSyncNeeded` is true (as `TranslogWriter.syncNeeded`). So with `Durability.ASYNC` an op is usually
     durable in Aspen at once, but counts as unsynced until the next sync. Waits are bounded by four times the
-    directory's `ioTimeout`, as the log's own blocking calls are; `drainSync` blocks new syncs until released.
+    directory's `ioTimeout`, as the log's own blocking calls are; `drainSync` blocks new syncs until released. Both
+    `syncTranslog` and `ensureTranslogSynced` tell the event listener (`onAfterTranslogSync`, whose engine side trims
+    the translog) after the sync, holding no sync permit: its failure reaches the caller without failing the engine,
+    as in `InternalTranslogManager`, while a failed sync goes to `onFailure`.
   - *Failure.* A failed batch breaks the log; a sync that times out is treated alike. The cause becomes the tragic
     exception (`getTragicExceptionIfClosed`), thrown as is by the call that met it, and every later call throws
     `AlreadyClosedException` with it as the cause, so the engine fails the shard. A failed sync is also reported to
@@ -140,7 +160,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     op to become durable is tragic as well, for the same reason as a sync.
   - *Reads.* `readOperation` reads from a window of the most recently added records (by bytes), else from the log
     from its position (putting a chunked op back together), waiting first if the op is not yet durable; a position
-    before the start or a non-op record is `null`.
+    before the start or a non-op record is `null`, as is one that a trim racing the read passed (the read fails, and
+    the position is then before the start), so a realtime get falls back to Lucene.
   - *Snapshots.* `recoverFromTranslog`, `restoreLocalHistoryFromTranslog` and `newChangesSnapshot` share one snapshot.
     Under the state lock it takes from `OpIndex` the winning op of each sequence number in range, as `Translog`'s
     snapshots resolve them: ops a trim marker covers are dropped, then the op of the highest primary term wins, and
@@ -170,15 +191,16 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     spec says "above the value"; OpenSearch's callers pass the first sequence number still needed). The target is
     lowered to the first position of any open snapshot. If it passes the last durable global-checkpoint record, the
     trim first waits for a record after the target to be durable: one already in flight (a sync's, or another trim's
-    copy), else the last value re-appended at the current term. A trim can commit in Aspen before a batch in flight,
+    copy), else the newest value known (the last synced one, or a newer one of a sync record in flight) re-appended
+    at the current term. A trim can commit in Aspen before a batch in flight,
     so without this a crash could leave no durable record, and the provider's tail read would fail. Trim
     markers are never re-appended: a marker covers only ops before itself, so once the log is trimmed past it no
     retained op matches it. `OpIndex` and the read window drop what goes before `AspenLog.trimBefore` runs, so a
     snapshot opened meanwhile never reads it; a trim whose target has not moved since the last one writes nothing.
     A failed or timed-out trim does not break the log (it keeps the records), but it is not swallowed either: from
     `trimUnreferencedTranslogFiles` and `rollTranslogGeneration` it goes to the event listener's `onFailure`, which
-    fails the engine, as in `InternalTranslogManager`; from `trimUnreferencedReaders` it is thrown to the engine, which
-    fails the flush or sync that called it. The re-append's failure breaks the log, as a sync's does. Retention by
+    fails the engine, as in `InternalTranslogManager`; from `trimUnreferencedReaders` it is thrown to the engine: a
+    flush that called it fails, and after a sync it is the event listener's failure, thrown to the sync's caller. The re-append's failure breaks the log, as a sync's does. Retention by
     size and age is not applied (see the 12-13 spec, "Retention").
   - *Rolling.* `rollTranslogGeneration` syncs (without telling the event listener) and trims, as
     `Translog.rollGeneration` syncs: the flush that calls it before committing then commits with a fresh last synced

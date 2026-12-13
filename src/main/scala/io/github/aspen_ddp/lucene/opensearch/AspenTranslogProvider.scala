@@ -5,8 +5,9 @@ import org.apache.lucene.store.FilterDirectory
 import org.opensearch.common.UUIDs
 import org.opensearch.core.index.shard.ShardId
 import org.opensearch.index.store.Store
-import org.opensearch.index.translog.{ShardTranslogContext, TranslogCorruptedException, TranslogManager,
-  TranslogManagerContext, TranslogProvider}
+import org.opensearch.index.engine.EngineConfig
+import org.opensearch.index.translog.{ShardTranslogContext, TranslogCorruptedException, TranslogDeletionPolicy,
+  TranslogManager, TranslogManagerContext, TranslogProvider, TranslogStats}
 
 import java.io.IOException
 import java.util.concurrent.TimeoutException
@@ -49,6 +50,49 @@ final class AspenTranslogProvider(logOptions: LogOptions = LogOptions(), readWin
     finally lock.close()
     uuid
 
+  /** For a read-only or closed shard's engine: the stats of the log's history `translogUUID`, read through the
+    * read-only view (no `write.lock` needed), as `AspenTranslogManager` counts them. A missing log or another history
+    * fails `TranslogCorruptedException`
+    */
+  override def readTranslogStats(engineConfig: EngineConfig, translogUUID: String,
+                                 deletionPolicy: TranslogDeletionPolicy): TranslogStats =
+    val dir = aspenDirectoryOf(engineConfig.getStore)
+    val reader = openReader(dir, translogUUID, source(engineConfig.getShardId))
+    val index = new OpIndex
+    val cursor = reader.read(reader.start)
+    try OpIndex.load(index, cursor, source(engineConfig.getShardId))
+    finally cursor.close()
+    index.stats(deletionPolicy.getLocalCheckpointOfSafeCommit)
+
+  /** For a closed shard's `NoOpEngine`, which holds `write.lock`: binds the log of history `translogUUID` (checked
+    * first through the read-only view, so a mismatch fails `TranslogCorruptedException` rather than starting a new
+    * history) and trims it before the first operation above the safe commit's local checkpoint, or to its end, as
+    * `AspenTranslogManager` trims. A global-checkpoint record re-appended first, with the last synced value, keeps one
+    * after the trim for `readLastSyncedGlobalCheckpoint`. Returns the stats after the trim
+    */
+  override def trimUnreferencedTranslog(engineConfig: EngineConfig, translogUUID: String,
+                                        deletionPolicy: TranslogDeletionPolicy): TranslogStats =
+    val dir = aspenDirectoryOf(engineConfig.getStore)
+    val src = source(engineConfig.getShardId)
+    val globalCheckpoint = lastSyncedGlobalCheckpoint(dir, translogUUID, src)
+    val log = new AspenLog(dir, LogName, translogUUID, logOptions)
+    val index = new OpIndex
+    val cursor = log.read(log.start)
+    val found =
+      try OpIndex.load(index, cursor, src)
+      finally cursor.close()
+    val safeCommit = deletionPolicy.getLocalCheckpointOfSafeCommit
+    val end = log.end
+    val target = index.outsideOps(index.firstPositionAbove(safeCommit).fold(end)(Ordering[LogPosition].min(_, end)))
+    if Ordering[LogPosition].gt(target, log.start) then
+      if !found.newestCheckpoint.exists((p, _) => Ordering[LogPosition].gteq(p, target)) then
+        val record = TranslogRecords.encode(
+          GlobalCheckpointRecord(globalCheckpoint, engineConfig.getPrimaryTermSupplier.getAsLong))
+        await(dir, log.append(record), s"appending a global checkpoint record to translog history $translogUUID")
+      await(dir, log.trimBefore(target), s"trimming translog history $translogUUID")
+      index.trimmedBefore(target)
+    index.stats(safeCommit)
+
 object AspenTranslogProvider:
   /** The name of the shard's translog log */
   val LogName = "translog"
@@ -69,14 +113,19 @@ object AspenTranslogProvider:
     * absence means the commit and the log disagree
     */
   def lastSyncedGlobalCheckpoint(dir: AspenDirectory, translogUUID: String, source: String): Long =
+    val reader = openReader(dir, translogUUID, source)
+    newestGlobalCheckpoint(reader).getOrElse:
+      throw new TranslogCorruptedException(source,
+        s"history $translogUUID holds no global checkpoint record in [${reader.start}, ${reader.end})")
+
+  /** The read-only view of the log, which must hold history `translogUUID`, else `TranslogCorruptedException` */
+  private def openReader(dir: AspenDirectory, translogUUID: String, source: String): AspenLogReader =
     val reader = AspenLogReader.open(dir, LogName).getOrElse:
       throw new TranslogCorruptedException(source, s"the shard has no log $LogName")
     if reader.historyId != translogUUID then
       throw new TranslogCorruptedException(source,
         s"the log holds translog history ${reader.historyId}, not $translogUUID")
-    newestGlobalCheckpoint(reader).getOrElse:
-      throw new TranslogCorruptedException(source,
-        s"history $translogUUID holds no global checkpoint record in [${reader.start}, ${reader.end})")
+    reader
 
   /** Reads the tail segment by segment, from the last back to the start's, stopping at the first segment in which a
     * record starts and whose records (up to where the later segment's were read from) hold a global-checkpoint record

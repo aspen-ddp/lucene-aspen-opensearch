@@ -2,10 +2,13 @@ package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenLogReader, DirectoryOptions, LogOptions}
 import org.opensearch.index.engine.InternalEngine
-import org.opensearch.index.translog.Translog
+import org.opensearch.index.translog.{Translog, TranslogException}
+import org.opensearch.index.translog.listener.TranslogEventListener
 import org.opensearch.threadpool.{TestThreadPool, ThreadPool}
 
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CopyOnWriteArrayList, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.stream.Stream
 import scala.concurrent.Future
 import scala.concurrent.duration.*
 import scala.util.Try
@@ -20,13 +23,14 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
     * the engine, the fixture and `dir`
     */
   private def withEngine[T](dir: AspenDirectory, durability: Translog.Durability = Translog.Durability.REQUEST,
-                            provider: AspenTranslogProvider = AspenTranslogProvider())
+                            provider: AspenTranslogProvider = AspenTranslogProvider(),
+                            listener: TranslogEventListener = TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER)
                            (body: (EngineFixture, InternalEngine) => T): T =
     val pool = new TestThreadPool("aspen-translog-manager")
     val fixture = EngineFixture(dir, pool, durability, provider)
     try
       fixture.bootstrap()
-      val engine = fixture.openEngine()
+      val engine = fixture.openEngine(listener)
       try
         val result = body(fixture, engine)
         assert(fixture.shard.translogFiles.isEmpty, "the engine wrote local translog files")
@@ -38,11 +42,12 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
       Try(dir.close())
 
   private def onEngine[T](durability: Translog.Durability = Translog.Durability.REQUEST,
-                          provider: AspenTranslogProvider = AspenTranslogProvider(), indexName: String = testName)
+                          provider: AspenTranslogProvider = AspenTranslogProvider(), indexName: String = testName,
+                          listener: TranslogEventListener = TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER)
                          (body: (EngineFixture, InternalEngine) => T): Future[T] =
     for
       index <- newIndex(indexName)
-      res <- blockingly(withEngine(open(index), durability, provider)(body))
+      res <- blockingly(withEngine(open(index), durability, provider, listener)(body))
     yield res
 
   /** The records of the translog log, decoded */
@@ -131,3 +136,29 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
       engine.flush(true, true)
       fixture.index(engine, "doc-3")
       fixture.shard.translogFiles shouldBe empty
+
+  atest("a failing after-sync listener reaches ensureTranslogSynced's caller without failing the engine"):
+    // The engine's own after-sync listener trims the translog; a failing trim is injected as a failing listener
+    // after it
+    val failing = AtomicBoolean(false)
+    val failures = new CopyOnWriteArrayList[String]()
+    val listener = new TranslogEventListener:
+      override def onAfterTranslogSync(): Unit =
+        if failing.get then throw new java.io.IOException("injected trim failure")
+      override def onFailure(reason: String, e: Exception): Unit = failures.add(reason)
+    onEngine(durability = Translog.Durability.ASYNC, listener = listener): (fixture, engine) =>
+      val first = fixture.index(engine, "doc-0")
+      engine.translogManager().ensureTranslogSynced(Stream.of(first.getTranslogLocation)) shouldBe true
+      failing.set(true)
+      val second = fixture.index(engine, "doc-1")
+      val e = intercept[TranslogException](
+        engine.translogManager().ensureTranslogSynced(Stream.of(second.getTranslogLocation)))
+      assert(e.getCause.getMessage.contains("injected trim failure"), e)
+      // The sync itself succeeded: the op is durable, nothing reported a failure, and the engine is open
+      engine.getPersistedLocalCheckpoint shouldBe 1
+      failures shouldBe empty
+      failing.set(false)
+      val third = fixture.index(engine, "doc-2")
+      engine.translogManager().ensureTranslogSynced(Stream.of(third.getTranslogLocation)) shouldBe true
+      engine.getPersistedLocalCheckpoint shouldBe 2
+      failures shouldBe empty

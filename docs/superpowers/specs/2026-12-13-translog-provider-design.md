@@ -269,13 +269,17 @@ As in the 12-12 spec's "`AspenTranslogManager`" section, with these changes:
 - **Global checkpoint record:** as in the 12-12 spec (one per sync, in the same batch as the ops it covers; the newest
   re-appended before trimming past it). The provider reads it through the read-only view, above; the manager also keeps
   the last synced value in memory for `getLastSyncedGlobalCheckpoint`.
-- **Rolling:** `rollTranslogGeneration` does nothing and `shouldRollTranslogGeneration` is false. Trimming is by
+- **Rolling:** `rollTranslogGeneration` syncs (without telling the event listener) and trims, as
+  `Translog.rollGeneration` syncs, so the flush that calls it commits with a fresh last synced global checkpoint (a
+  later ruling; this bullet first said it does nothing). `shouldRollTranslogGeneration` is false. Trimming is by
   position, and a `Location`'s generation is the log segment, so no `AspenLog.roll()` is asked for.
 - **Retention:** the log is trimmed before the first retained op with `seqNo > min(the deletion policy's
   getLocalCheckpointOfSafeCommit(), setMinSeqNoToKeep's value)`, never past a position an open snapshot is reading.
   The deletion policy's retention by size and age is not applied: `TranslogDeletionPolicy` exposes it only through
   `minTranslogGenRequired`, over local reader files, and with soft deletes (always on) OpenSearch ignores those
-  deprecated settings anyway. A plugin's custom deletion policy is therefore not supported with this provider.
+  deprecated settings anyway. A plugin's custom deletion policy is therefore not supported with a plugin provider:
+  the fork's `EngineConfigFactory` refuses the combination (`translog provider of plugin [<class>] cannot be used with
+  a custom translog deletion policy`).
 - **No scratch translog** and no engine subclass.
 
 ### Binding and fencing

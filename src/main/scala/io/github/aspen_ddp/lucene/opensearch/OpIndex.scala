@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.LogPosition
+import io.github.aspen_ddp.lucene.{LogCursor, LogPosition}
 import org.opensearch.index.seqno.SequenceNumbers
+import org.opensearch.index.translog.TranslogStats
 
 import scala.collection.mutable
 
@@ -86,6 +87,19 @@ final class OpIndex:
     ops.values.forEach(e => max = math.max(max, e.seqNo))
     above.clear()
 
+  /** The translog's stats: every retained operation, and as uncommitted those above `safeCommit`, the safe commit's
+    * local checkpoint. The earliest age is that of the oldest operation, from when it was added or loaded
+    */
+  def stats(safeCommit: Long): TranslogStats =
+    val (uncommittedOps, uncommittedBytes) = opsAbove(safeCommit)
+    new TranslogStats.Builder()
+      .numberOfOperations(opCount)
+      .translogSizeInBytes(bytes)
+      .uncommittedOperations(uncommittedOps)
+      .uncommittedSizeInBytes(uncommittedBytes)
+      .earliestLastModifiedAge(oldestAddedAt.fold(0L)(t => math.max(0L, System.currentTimeMillis() - t)))
+      .build()
+
   /** The highest sequence number of the retained operations, `NO_OPS_PERFORMED` if there are none */
   def maxSeqNo: Long = max
 
@@ -113,6 +127,29 @@ final class OpIndex:
     Winners(byPosition.map(_._1).toIndexedSeq, byPosition.map(_._2).sorted.toIndexedSeq, dropped)
 
 object OpIndex:
+  /** What loading found besides the operations and trim markers: the newest global-checkpoint record (its position and
+    * value) and the last record's position
+    */
+  final case class Loaded(newestCheckpoint: Option[(LogPosition, Long)], lastRecord: Option[LogPosition])
+
+  /** Adds to `index` the operations and trim markers of the records `cursor` yields, from a position where no chunk set
+    * is open, putting chunked operations back together. A chunk set cut short by a broken writer is dropped
+    * (`ChunkAssembler`, naming `source`). The caller closes `cursor`
+    */
+  def load(index: OpIndex, cursor: LogCursor, source: String): Loaded =
+    val assembler = ChunkAssembler(source)
+    var newest = Option.empty[(LogPosition, Long)]
+    var last = Option.empty[LogPosition]
+    cursor.foreach: (p, bytes) =>
+      assembler.offer(p, bytes).foreach: whole =>
+        whole.record match
+          case OpRecord(op) => index.add(whole.first, op.seqNo, op.primaryTerm, whole.size, last = whole.last)
+          case trim: TrimRecord => index.addTrim(trim, p)
+          case GlobalCheckpointRecord(gcp, _) => newest = Some((p, gcp))
+          case _: ChunkRecord => () // never whole: `ChunkAssembler` checks that a set holds an operation
+      last = Some(p)
+    Loaded(newest, last)
+
   /** An operation of the log, its last record at `last`. `addedAt` is when this process added or loaded it */
   final case class Entry(seqNo: Long, term: Long, size: Int, addedAt: Long, last: LogPosition)
 

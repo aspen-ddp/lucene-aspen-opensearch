@@ -31,6 +31,11 @@ locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen"
      the peer or the remote store is replaced by opening the index and replaying its translog.
    - Tested with OpenSearch's integration test framework on a small in-process cluster over an in-memory Aspen
      system: create, index, refresh, search, restart a node, delete.
+   - Runtime permissions and native libraries: src/main/resources/plugin-security.policy grants nothing yet. The
+     AspenClient's sockets (and anything else Aspen needs at run time) are granted here, once a node connects to an
+     Aspen system. Until then the plugin-load check proves only that the bundled classes load (LinkageCheck loads a
+     class of each bundled library): native libraries (zstd-jni, taken from OpenSearch's lib/, and Netty's native
+     transports) and runtime permissions are untested until this item runs the plugin against a real Aspen system.
    Needs from lucene-aspen: a shared scheduler. Each AspenDirectory starts its own lease-renewal thread, and each
    writer its own reclaimer; a node serving hundreds of shards (primaries and replicas) would run hundreds of
    threads. Let DirectoryOptions take a shared ScheduledExecutorService. Leases stay per index (they live in each

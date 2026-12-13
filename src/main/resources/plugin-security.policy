@@ -1,3 +1,4 @@
-// Empty for now: the Aspen network permissions (sockets) are added with the translog work
+// Empty for now: the Aspen network permissions (the AspenClient's sockets) are added with the store plugin, Todo.txt
+// item 1, which is the first part to connect to an Aspen system from a running node
 grant {
 };

@@ -200,7 +200,9 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
         out += pending.pollFirst()
       out.result()
     durable.foreach: record =>
-      record.globalCheckpoint.foreach(gcp => lastSyncedGlobalCheckpoint = gcp)
+      // Only ever raised: a trim's re-appended copy carries the newest value known, but a record in flight may still
+      // land after a newer one is processed
+      record.globalCheckpoint.foreach(gcp => lastSyncedGlobalCheckpoint = math.max(lastSyncedGlobalCheckpoint, gcp))
       record.seqNo.foreach(seqNo => context.persistedSequenceNumberConsumer.accept(seqNo))
     state.synchronized:
       durableThrough = Some(maxOf(durableThrough, p))
@@ -217,7 +219,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
     else
       val p = TranslogRecords.position(target.get)
       ensureOpen()
-      syncing("translog sync failed"):
+      val synced = syncing("translog sync failed"):
         val waitFor = state.synchronized:
           loaded()
           if syncedThrough.exists(s => Ordering[LogPosition].gt(s, p)) then
@@ -227,8 +229,11 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
               case Some((q, _, f)) if Ordering[LogPosition].gt(q, p) => Some(f)
               case _ => Some(enqueueSync(config.getGlobalCheckpointSupplier.getAsLong))
         waitFor.foreach(f => await(f, s"syncing translog location $p"))
-        if waitFor.isDefined then listener.onAfterTranslogSync()
         waitFor.isDefined
+      // Outside `syncing`, as in syncTranslog and InternalTranslogManager: the listener (which trims) runs without a
+      // sync permit, and its failure reaches the caller without failing the engine
+      if synced then listener.onAfterTranslogSync()
+      synced
 
   override def syncTranslog(): Unit =
     ensureOpen()
@@ -322,10 +327,22 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       // A record not yet durable is not readable. Waiting past the limit breaks the translog, as a sync does: the
       // batch holding it has outlasted the log's own failure detection, so the log is as good as broken
       await(durable, s"waiting for translog location $p")
-      Option.when(Ordering[LogPosition].gteq(p, log.start))(readWhole(p))
+      readRetained(p)
     bytes.map(TranslogRecords.decode) match
       case Some(OpRecord(op)) => op
       case _ => null
+
+  /** The record at `p`, its chunks put together, unless the log was trimmed past it. A trim racing the read makes it
+    * fail: if `p` is then before the start, it is gone (as a trimmed location is, for a realtime get to fall back to
+    * Lucene), else the failure stands
+    */
+  private def readRetained(p: LogPosition): Option[Array[Byte]] =
+    def trimmed = Ordering[LogPosition].lt(p, log.start)
+    if trimmed then
+      None
+    else
+      try Some(readWhole(p))
+      catch case e: IOException if trimmed => None
 
   /** The record at `p`, its chunks put together */
   private def readWhole(p: LogPosition): Array[Byte] =
@@ -349,16 +366,7 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   override def getTranslogStats: TranslogStats =
     ensureOpen()
     val safeCommit = context.deletionPolicy.getLocalCheckpointOfSafeCommit
-    state.synchronized:
-      val index = loaded()
-      val (uncommittedOps, uncommittedBytes) = index.opsAbove(safeCommit)
-      new TranslogStats.Builder()
-        .numberOfOperations(index.opCount)
-        .translogSizeInBytes(index.bytes)
-        .uncommittedOperations(uncommittedOps)
-        .uncommittedSizeInBytes(uncommittedBytes)
-        .earliestLastModifiedAge(index.oldestAddedAt.fold(0L)(t => math.max(0L, System.currentTimeMillis() - t)))
-        .build()
+    state.synchronized(loaded().stats(safeCommit))
 
   /** As `InternalTranslogManager`'s: the bytes of the operations above the last commit's local checkpoint reach the
     * threshold, and a new commit would cover more of them (the processed checkpoint is past the last commit's) or all
@@ -602,7 +610,9 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
           None
         else
           val inFlight = openSync.collect { case (q, _, f) if Ordering[LogPosition].gteq(q, target) => f }
-          Some(inFlight.getOrElse(enqueueSync(lastSyncedGlobalCheckpoint)))
+          // The newest value known: a sync record before the target may be durable and not yet processed
+          val newest = openSync.fold(lastSyncedGlobalCheckpoint)((_, gcp, _) => math.max(gcp, lastSyncedGlobalCheckpoint))
+          Some(inFlight.getOrElse(enqueueSync(newest)))
       Some(Trim(target, keepAbove, heldBack, checkpointed))
 
   /** As `RemoteFsTranslog`'s: the operations from `seqNo` on are kept, and the value never goes backwards */
@@ -627,22 +637,15 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   private def loaded(): OpIndex =
     if opIndex == null then
       val index = new OpIndex
-      val start = log.start
-      val cursor = log.read(start)
-      val assembler = ChunkAssembler(source)
-      try
-        cursor.foreach: (p, bytes) =>
-          assembler.offer(p, bytes).foreach: whole =>
-            whole.record match
-              case OpRecord(op) => index.add(whole.first, op.seqNo, op.primaryTerm, whole.size, last = whole.last)
-              case trim: TrimRecord => index.addTrim(trim, p)
-              case GlobalCheckpointRecord(gcp, _) =>
-                if syncedThrough.forall(Ordering[LogPosition].lt(_, p)) then
-                  syncedThrough = Some(p)
-                  lastSyncedGlobalCheckpoint = gcp
-              case _: ChunkRecord => () // never whole: `ChunkAssembler` checks that a set holds an operation
-          durableThrough = Some(maxOf(durableThrough, p))
-      finally cursor.close()
+      val cursor = log.read(log.start)
+      val found =
+        try OpIndex.load(index, cursor, source)
+        finally cursor.close()
+      found.newestCheckpoint.foreach: (p, gcp) =>
+        if syncedThrough.forall(Ordering[LogPosition].lt(_, p)) then
+          syncedThrough = Some(p)
+          lastSyncedGlobalCheckpoint = gcp
+      found.lastRecord.foreach(p => durableThrough = Some(maxOf(durableThrough, p)))
       val end = log.end
       lastWrite = new Translog.Location(end.segment, end.offset - 1L, Int.MaxValue)
       opIndex = index
