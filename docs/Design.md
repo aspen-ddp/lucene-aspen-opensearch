@@ -137,8 +137,10 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     `min(safe commit's local checkpoint, setMinSeqNoToKeep's value - 1)`, or to the log's end if there is none.
     `setMinSeqNoToKeep` keeps the ops from its value on and never goes backwards, as in `RemoteFsTranslog` (the 12-13
     spec says "above the value"; OpenSearch's callers pass the first sequence number still needed). The target is
-    lowered to the first position of any open snapshot. If it passes the newest global-checkpoint record, that value
-    is re-appended (at the current term) and waited for first, so the provider's tail read always finds one. Trim
+    lowered to the first position of any open snapshot. If it passes the last durable global-checkpoint record, the
+    trim first waits for a record after the target to be durable: one already in flight (a sync's, or another trim's
+    copy), else the last value re-appended at the current term. A trim can commit in Aspen before a batch in flight,
+    so without this a crash could leave no durable record, and the provider's tail read would fail. Trim
     markers are never re-appended: a marker covers only ops before itself, so once the log is trimmed past it no
     retained op matches it. `OpIndex` and the read window drop what goes before `AspenLog.trimBefore` runs, so a
     snapshot opened meanwhile never reads it; a trim whose target has not moved since the last one writes nothing.

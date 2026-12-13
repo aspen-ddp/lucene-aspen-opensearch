@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenLogReader, DirectoryOptions}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenLogReader, DirectoryOptions, LogOptions}
 import org.opensearch.index.engine.InternalEngine
 import org.opensearch.index.translog.Translog
 import org.opensearch.threadpool.{TestThreadPool, ThreadPool}
@@ -17,12 +17,16 @@ class AspenTranslogTrimSuite extends AspenOpenSearchSuite:
 
   /** Runs `body` on a bootstrapped shard's directory, fixture and recovered engine, then closes them */
   private def onEngine[T](body: (AspenDirectory, EngineFixture, InternalEngine) => T): Future[T] =
+    onEngineWith(AspenTranslogProvider())(body)
+
+  private def onEngineWith[T](provider: AspenTranslogProvider)
+                             (body: (AspenDirectory, EngineFixture, InternalEngine) => T): Future[T] =
     for
       index <- newIndex()
       res <- blockingly:
         val dir = AspenDirectory.open(index, opts)(using executionContext)
         val pool = new TestThreadPool("aspen-translog-trim")
-        val fixture = EngineFixture(dir, pool, Translog.Durability.REQUEST)
+        val fixture = EngineFixture(dir, pool, Translog.Durability.REQUEST, provider)
         try
           fixture.bootstrap()
           val engine = fixture.openEngine()
@@ -114,3 +118,20 @@ class AspenTranslogTrimSuite extends AspenOpenSearchSuite:
       engine.translogManager().trimUnreferencedTranslogFiles()
       engine.translogManager().trimUnreferencedTranslogFiles()
       records(dir) shouldBe before
+
+  atest("a trim past the last durable global checkpoint waits for the sync in flight"):
+    // A batch lingers a second before it commits, so a sync started just before the trim is still in flight
+    onEngineWith(AspenTranslogProvider(LogOptions(linger = 1.second))): (dir, fixture, engine) =>
+      val manager = engine.translogManager()
+      (0 to 4).foreach(i => manager.add(op(s"doc-$i", i, 1)))
+      manager.syncTranslog()
+      manager.getDeletionPolicy.setLocalCheckpointOfSafeCommit(4)
+      fixture.globalCheckpoint.set(4)
+      val syncer = new Thread(() => manager.syncTranslog())
+      syncer.start()
+      Thread.sleep(300)
+      manager.trimUnreferencedReaders()
+      // Once the trim returns, the log must still hold a durable global-checkpoint record
+      fixture.provider.readLastSyncedGlobalCheckpoint(fixture.shard.context, manager.getTranslogUUID) shouldBe 4
+      syncer.join(30000)
+      opSeqNos(dir) shouldBe empty

@@ -42,11 +42,13 @@ import scala.util.{Failure, Success, Try}
   *
   * '''Retention.''' Trimming frees the log before the first operation above `min(the safe commit's local
   * checkpoint, setMinSeqNoToKeep's value - 1)`, or up to the log's end if there is none, but never past the first
-  * position of an open snapshot. If that passes the newest global-checkpoint record, the record is re-appended first
-  * and waited for, so the provider always finds one in the tail. A trim marker needs no such care: it covers only
-  * operations before itself, so once the log is trimmed past it no retained operation matches it. The `OpIndex` drops
-  * what is trimmed before the log is trimmed, so no snapshot opened meanwhile reads it. `rollTranslogGeneration` syncs,
-  * as `Translog.rollGeneration` does, so the trim that follows a flush's commit frees what the commit covers at once.
+  * position of an open snapshot. If that passes the last durable global-checkpoint record, the trim first waits for a
+  * record after it to be durable (one in flight, else a re-appended copy), so the log always holds a durable one for
+  * the provider to find in the tail, even if the trim commits before a batch in flight. A trim marker needs no such
+  * care: it covers only operations before itself, so once the log is trimmed past it no retained operation matches
+  * it. The `OpIndex` drops what is trimmed before the log is trimmed, so no snapshot opened meanwhile reads it.
+  * `rollTranslogGeneration` syncs, as `Translog.rollGeneration` does, so the trim that follows a flush's commit frees
+  * what the commit covers at once.
   *
   * '''Locks.''' Three, always taken in this order:
   *  - `syncGate`, a fair semaphore: each sync holds one permit while it runs; `drainSync` takes them all.
@@ -541,12 +543,13 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
         val keepAbove = minSeqNoToKeep.fold(safeCommit)(s => math.min(safeCommit, s - 1))
         if trimmedAbove.contains(keepAbove) then None else planTrim(keepAbove)
       planned.foreach: plan =>
-        plan.reappended.foreach(f => await(f, "re-appending the global checkpoint before a trim"))
+        plan.checkpointed.foreach(f => await(f, "a global-checkpoint record before a trim"))
         await(log.trimBefore(plan.target), s"trimming the translog before ${plan.target}", breaks = false)
         if !plan.heldBack then state.synchronized { trimmedAbove = Some(plan.keepAbove) }
 
   /** Under `state`: where to trim to keep the operations above `keepAbove`. Drops what goes from the `OpIndex` and the
-    * read window, and re-appends the newest global-checkpoint record if the trim passes it. `None` if nothing goes
+    * read window. If the trim passes the last durable global-checkpoint record, the trim waits first for one after the
+    * target: the record in flight, if any, else a re-appended copy. `None` if nothing goes
     */
   private def planTrim(keepAbove: Long): Option[Trim] =
     val index = loaded()
@@ -563,10 +566,15 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
       val gone = window.headMap(target)
       gone.values.forEach(bytes => windowBytes -= bytes.length)
       gone.clear()
-      val newestSync = (syncedThrough ++ openSync.map(_._1)).maxOption
-      val reappended = Option.when(newestSync.forall(Ordering[LogPosition].lt(_, target))):
-        enqueueSync(lastSyncedGlobalCheckpoint)
-      Some(Trim(target, keepAbove, heldBack, reappended))
+      // The trim may commit before a batch in flight: unless a durable global-checkpoint record stays, it waits for
+      // the one in flight after the target, or re-appends one
+      val checkpointed =
+        if syncedThrough.exists(Ordering[LogPosition].gteq(_, target)) then
+          None
+        else
+          val inFlight = openSync.collect { case (q, _, f) if Ordering[LogPosition].gteq(q, target) => f }
+          Some(inFlight.getOrElse(enqueueSync(lastSyncedGlobalCheckpoint)))
+      Some(Trim(target, keepAbove, heldBack, checkpointed))
 
   /** As `RemoteFsTranslog`'s: the operations from `seqNo` on are kept, and the value never goes backwards */
   override def setMinSeqNoToKeep(seqNo: Long): Unit = state.synchronized:
@@ -634,11 +642,11 @@ object AspenTranslogManager:
     */
   private final case class Pending(position: LogPosition, seqNo: Option[Long], globalCheckpoint: Option[Long])
 
-  /** A trim to `target`, keeping the operations above `keepAbove` unless `heldBack` by a snapshot, once `reappended`,
-    * the copy of the newest global-checkpoint record, is durable
+  /** A trim to `target`, keeping the operations above `keepAbove` unless `heldBack` by a snapshot, once
+    * `checkpointed`, a global-checkpoint record after the target (in flight or re-appended), is durable
     */
   private final case class Trim(target: LogPosition, keepAbove: Long, heldBack: Boolean,
-                                reappended: Option[Future[Unit]])
+                                checkpointed: Option[Future[Unit]])
 
   /** The first sequence number from `from` to `to` that `seqNos` (in order, all in range) lacks */
   private def firstMissing(seqNos: IndexedSeq[Long], from: Long, to: Long): Option[Long] =
