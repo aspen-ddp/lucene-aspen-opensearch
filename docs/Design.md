@@ -68,6 +68,13 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
   taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until items 2 and
   3, the plugin refuses replicas and resize for these indices.
+- **Implemented:** `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and
+  `Final`: an index never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an
+  `AspenTranslogProvider` when it is true. The setting's own validator refuses, until items 2 and 3 lift them,
+  `index.number_of_replicas` above 0 (`index.aspen.enabled requires index.number_of_replicas = 0: replicas of Aspen
+  indices are not supported yet`) and a resize source, that is shrink, split or clone (`an index.aspen.enabled index
+  cannot be the target of shrink, split or clone yet`). Combining it with remote translog, segment replication,
+  pluggable data formats or an ingestion source is refused by OpenSearch's `EngineConfigFactory`, not by the plugin.
 - **Implemented:** `AspenTranslogProvider`'s shard-level calls. It finds the `AspenDirectory` under the store's
   wrappers (any other store fails, naming `index.aspen.enabled`). `readLastSyncedGlobalCheckpoint` reads the tail of
   the read-only view segment by segment, from the last segment in which a record starts back towards the start,
