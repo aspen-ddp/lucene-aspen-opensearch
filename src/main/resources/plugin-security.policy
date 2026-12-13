@@ -1,0 +1,3 @@
+// Empty for now: the Aspen network permissions (sockets) are added with the translog work
+grant {
+};

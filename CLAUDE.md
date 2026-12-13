@@ -39,9 +39,14 @@ same change. A part that is designed but not yet built is marked as planned ther
   Lucene's. OpenSearch refuses a plugin that duplicates classes on its own classpath: shade clashing packages
 
 ## Building and Testing
-- Not set up yet: the sbt build is the first step of `Todo.txt` item 1. It will mirror lucene-aspen's: `sbt test`, or
-  `sbt 'testOnly *TestName -- -z "test substring"'` for one test, against an in-memory Aspen system (Aspen's test
-  fixtures, as lucene-aspen's tests use them)
+- `sbt test`, or `sbt 'testOnly *TestName -- -z "test substring"'` for one test, against an in-memory Aspen system
+  (Aspen's test fixtures, as lucene-aspen's tests use them)
+- `sbt pluginZip` builds `target/lucene-aspen-opensearch-<version>.zip`; `scripts/check-plugin-loads.sh ../OpenSearch`
+  installs it into a copy of the fork's local distribution, starts a node and checks the plugin loads without jar hell.
+  Rerun both after any dependency bump (a new clash needs a shade rule: see `build.sbt`)
+- Publish steps: `sbt publishLocal` in `../aspen` and `../lucene-aspen`; in `../OpenSearch` (branch `lucene-on-aspen`)
+  `JAVA_HOME=<a JDK 21 with javac> ./gradlew publishToMavenLocal localDistro`. JDK 25 here has no javac, so Gradle
+  refuses it as a toolchain
 
 ## Development Rules
 - Prefer Scala 3 "quiet mode" syntax. Braces should still be used when they clearly enhance readability

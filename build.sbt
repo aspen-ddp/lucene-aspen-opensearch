@@ -1,0 +1,81 @@
+import sbtassembly.AssemblyPlugin.autoImport.*
+
+// Aspen, lucene-aspen and OpenSearch are not published to a public repository: run "sbt publishLocal" in lucene-aspen
+// (and Aspen), and "./gradlew publishToMavenLocal localDistro" in ../OpenSearch (branch lucene-on-aspen)
+val aspenVersion = "0.6-SNAPSHOT"
+val openSearchVersion = "3.11.0-SNAPSHOT"
+val shadePrefix = "io.github.aspen_ddp.lucene.opensearch.shaded"
+
+lazy val root = (project in file(".")).
+  settings(
+    name         := "lucene-aspen-opensearch",
+    version      := "0.1-SNAPSHOT",
+    scalaVersion := "3.7.3",
+    organization := "io.github.aspen-ddp",
+
+    scalacOptions ++= Seq("-feature", "-deprecation"),
+    resolvers += Resolver.mavenLocal,
+
+    libraryDependencies ++= Seq(
+      // Lucene comes only from OpenSearch (Provided, and its test framework): it must never be in the assembly
+      ("io.github.aspen-ddp" %% "lucene-aspen" % "0.1-SNAPSHOT").excludeAll(ExclusionRule("org.apache.lucene")),
+      // The test part has the fixtures that run a whole Aspen system in memory (IntegrationTestSuite)
+      "io.github.aspen-ddp" %% "aspen"      % aspenVersion % "test->test",
+      "org.opensearch"      %  "opensearch" % openSearchVersion % Provided,
+      "org.opensearch.test" %  "framework"  % openSearchVersion % Test,
+      "org.scalatest"       %% "scalatest"  % "3.2.18" % Test,
+    ),
+
+    Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "10", "5"),
+    Test / fork := true,
+    Test / testForkedParallel := true,
+    Test / javaOptions ++= "-ea" +: quietJvm,
+
+    // One jar of this project and its runtime dependencies. Provided dependencies (OpenSearch, so Lucene) are left out
+    assembly / assemblyJarName := s"${name.value}-${version.value}-assembly.jar",
+    assembly / assemblyMergeStrategy := {
+      case PathList("META-INF", "versions", _*) => MergeStrategy.first
+      case PathList("META-INF", "services", _*) => MergeStrategy.concat
+      case PathList("META-INF", _*)             => MergeStrategy.discard
+      case "module-info.class"                  => MergeStrategy.discard
+      case _                                    => MergeStrategy.first
+    },
+    // Shaded packages: bundled libraries whose classes clash with OpenSearch's own (jar hell). Final list, found by
+    // scripts/check-plugin-loads.sh:
+    //   com.google.protobuf  clashes with protobuf-java in OpenSearch's lib/ (3.25.8)
+    //   reactor, org.reactivestreams  clash with reactor-core and reactive-streams in OpenSearch's lib/
+    // Left out of the assembly instead: zstd-jni (com.github.luben). Its JNI methods are bound by class name, so it
+    // cannot be shaded, and OpenSearch's lib/ already provides it
+    assembly / assemblyExcludedJars := {
+      (assembly / fullClasspath).value.filter(_.data.getName.startsWith("zstd-jni"))
+    },
+    assembly / assemblyShadeRules := shadedPackages.map(p => ShadeRule.rename(s"$p.**" -> s"$shadePrefix.$p.@1").inAll),
+
+    pluginZip := {
+      val jar = assembly.value
+      val v = version.value
+      val dir = target.value / "plugin"
+      IO.delete(dir)
+      val res = (Compile / resourceDirectory).value
+      val descriptor = IO.read(res / "plugin-descriptor.properties")
+        .replace("@version@", v)
+        .replace("@description@", "Stores OpenSearch shard translogs and Lucene indexes in Aspen through lucene-aspen")
+      IO.write(dir / "plugin-descriptor.properties", descriptor)
+      IO.copyFile(res / "plugin-security.policy", dir / "plugin-security.policy")
+      IO.copyFile(jar, dir / jar.getName)
+      val zip = target.value / s"${name.value}-$v.zip"
+      IO.zip(Path.allSubpaths(dir), zip, None)
+      streams.value.log.info(s"Built $zip")
+      zip
+    },
+  )
+
+lazy val pluginZip = taskKey[File]("Builds the OpenSearch plugin zip")
+
+// Packages to shade (see assemblyShadeRules above)
+lazy val shadedPackages: Seq[String] = Seq("com.google.protobuf", "reactor", "org.reactivestreams")
+
+// JVM options that keep test output clean: Lucene's Vector API, and the JDK's warnings about zstd-jni's native library
+// and Scala's use of sun.misc.Unsafe (both from Aspen's dependencies). --sun-misc-unsafe-memory-access needs JDK 23+
+lazy val quietJvm = Seq("--add-modules=jdk.incubator.vector", "--enable-native-access=ALL-UNNAMED",
+  "--sun-misc-unsafe-memory-access=allow")
