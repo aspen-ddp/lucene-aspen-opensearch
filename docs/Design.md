@@ -6,8 +6,9 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 where they and this document differ, this document and the code are current.
 
 **Status:** designed, nothing built yet. The translog is specified
-(`docs/superpowers/specs/2026-12-12-opensearch-translog-design.md`); the store plugin, copy-free replicas and fast
-failover are outlined below and in `Todo.txt`.
+(`docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising
+`2026-12-12-opensearch-translog-design.md`); the store plugin, copy-free replicas and fast failover are outlined below
+and in `Todo.txt`.
 
 ## What it is
 
@@ -42,24 +43,42 @@ How lucene-aspen's parts map onto OpenSearch's:
 | remote store fence (conditional writes) | lucene-aspen's `write.lock` fence, which every writer transaction and log append checks |
 | replica promotion in seconds | a takeover of `write.lock` and a translog replay; today it waits up to `leaseExpiry` (30 s) for a crashed primary |
 
+## OpenSearch fork
+
+The plugin targets a fork of OpenSearch (`aspen-ddp/OpenSearch`, checked out at `../OpenSearch`), not a stock release.
+Route B needs seams OpenSearch keeps from plugins: on stock OpenSearch the translog would need reflection and a fake
+local translog file, and copy-free replicas could not be built cleanly at all. Changes to OpenSearch are made on its
+branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
+OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
+item 6). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+
+- **Translog provider (planned):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates a
+  shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint, and
+  starts a new history. Every place OpenSearch read or created local translog files goes through it; OpenSearch's own
+  behaviour is the default provider. Plugin providers are allowed only for document-replication `InternalEngine`
+  indices on a local store until item 3.
+- **A store shared with the primary (planned, item 3):** a replica mode in which replicas neither commit nor copy files.
+  Needs its own spec.
+
 ## The translog (planned)
 
-Specified in `docs/superpowers/specs/2026-12-12-opensearch-translog-design.md`. In short:
+Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In short:
 
-- `AspenEngine extends InternalEngine` and overrides `createTranslogManager` to return an `AspenTranslogManager` for
-  the shard's `AspenDirectory`; `AspenEnginePlugin` registers the engine when an index setting enables it.
+- The engine is OpenSearch's own `InternalEngine`. `AspenEnginePlugin` returns an `AspenTranslogProvider` when the final
+  index setting enabling Aspen is set; the provider creates an `AspenTranslogManager` for the shard's `AspenDirectory`,
+  reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
+  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until items 2 and
+  3, the plugin refuses replicas and resize for these indices.
 - `AspenTranslogManager` implements OpenSearch's `TranslogManager` over one `AspenLog` named `translog`, whose history
   id is the translog UUID. It keeps no local files: it adds operations without waiting (`AspenLog.enqueue`), syncs by
   waiting for durability, marks sequence numbers persisted, replays and snapshots by sequence number from an
   in-memory index of the retained log, writes trim markers and a global-checkpoint record per sync as records of its
   own, and trims by OpenSearch's deletion policy (`AspenLog.trimBefore`). `Translog.Location` is the log position
-  (generation = segment, location = offset).
+  (generation = segment, location = offset); rolling a generation does nothing. Both durability modes keep OpenSearch's
+  semantics.
 - The log is fenced by the shard's `write.lock`, which the engine's `IndexWriter` holds; a primary that was taken over
   can append nothing, and its successor replays every operation it acknowledged.
-- **Work-arounds** for internals OpenSearch keeps from plugins: the engine's `LocalCheckpointTracker` is reached by
-  reflection, and a scratch local translog is written before each engine starts because `Store.trimUnsafeCommits`
-  reads the global checkpoint from a local file. The scratch translog is regenerated every time and never a source of
-  truth. Changing OpenSearch upstream is the right long-term fix (`Todo.txt` item 6).
+- No work-arounds: no reflection and no local translog files, through the fork's translog provider.
 
 ## The store plugin (planned)
 
@@ -76,15 +95,16 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 
 ## Constraints
 
-- **Versions.** OpenSearch 3.10.1 (`../OpenSearch` is the reference checkout) runs Lucene 10.6.0, and a plugin cannot
-  bundle its own Lucene, so lucene-aspen builds against Lucene 10.6.0 too. Both projects keep their Lucene version in
-  step with OpenSearch's.
+- **Versions.** The fork's `lucene-on-aspen` branch (3.11.0-SNAPSHOT) runs Lucene 10.6.1, and a plugin cannot bundle
+  its own Lucene, so lucene-aspen builds against Lucene 10.6.1 too. Both projects keep their Lucene version in step
+  with the fork's. The plugin zip installs only into a distribution built from that branch.
 - **Packaging.** The plugin zip carries lucene-aspen, Aspen and their dependencies, but not OpenSearch's or Lucene's
   jars. OpenSearch refuses a plugin whose jars duplicate classes on its own classpath; Aspen's protobuf-java and
   Netty overlap with OpenSearch's, so clashing packages are shaded in the zip (to be confirmed first, `Todo.txt`
   item 1).
 - **Classloaders.** A plugin's classes are in their own classloader, so nothing package-private in OpenSearch can be
-  implemented or called from here without reflection; OpenSearch's `Translog` cannot be subclassed.
+  implemented or called from here. What the plugin needs is made public in the fork, as extension points, rather than
+  reached by reflection.
 
 ## Key trade-offs
 

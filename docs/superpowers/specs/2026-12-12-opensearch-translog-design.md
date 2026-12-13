@@ -1,6 +1,9 @@
 # OpenSearch translog over AspenLog: design
 
-Date: 2026-12-12. Todo item 1. Status: designed, not built.
+Date: 2026-12-12. Todo item 1. Status: designed, not built. **Revised by
+`2026-12-13-translog-provider-design.md`**: the project now targets a fork of OpenSearch, which gains a translog
+provider extension point, replacing this spec's engine subclass, reflection and scratch translog. Where they differ,
+that spec is current; this one's description of `AspenTranslogManager` still applies except where it says otherwise.
 
 This spec was split from lucene-aspen's `docs/superpowers/specs/2026-12-12-durable-translog-design.md`, which designed
 the core log and this OpenSearch translog together. The core log is built in lucene-aspen as `AspenLog`; this part,

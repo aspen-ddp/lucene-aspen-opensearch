@@ -24,11 +24,15 @@ same change. A part that is designed but not yet built is marked as planned ther
   code in a package under `io.github.aspen_ddp.aspen`
 
 ## OpenSearch
-- Targets OpenSearch 3.10.1; a checkout is at `../OpenSearch` for reference. Lucene's version follows OpenSearch's
-  (10.6.0), here and in lucene-aspen
-- The plugin builds against stock OpenSearch. Internals OpenSearch keeps from plugins are worked around in the plugin
-  (see "Reaching OpenSearch engine internals" in the translog spec); changing OpenSearch upstream is the long-term fix,
-  tracked in `Todo.txt`
+- Targets a fork of OpenSearch, `aspen-ddp/OpenSearch`, checked out at `../OpenSearch`. **All OpenSearch changes go on
+  its branch `lucene-on-aspen`**, kept rebasable on upstream main. The plugin builds against that branch's
+  3.11.0-SNAPSHOT jars: run `./gradlew publishToMavenLocal` there after every OpenSearch change, as `sbt publishLocal`
+  is run for lucene-aspen. Lucene's version follows the fork's (10.6.1), here and in lucene-aspen
+- No work-arounds for internals OpenSearch keeps from plugins: change OpenSearch instead. Each change is a general
+  extension point that fits OpenSearch's architecture (as `EnginePlugin`'s hooks are resolved in `EngineConfigFactory`
+  and carried on `EngineConfig`), behaves exactly as before for indices that do not use it, and meets OpenSearch's
+  contribution standards (spotless, javadoc, `@ExperimentalApi` on new API, tests in its own suites, a `CHANGELOG.md`
+  entry), so it can be proposed upstream as is
 - `InternalTranslogManager`, `Translog`, `InternalEngine` and `IndexShard` are the reference for translog and engine
   behaviour; OpenSearch's `TranslogTests`, `InternalEngineTests` and `EngineTestCase` for what to test
 - The plugin zip carries this project's jars, lucene-aspen, Aspen and their dependencies, never OpenSearch's or

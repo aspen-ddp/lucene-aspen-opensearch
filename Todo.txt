@@ -18,32 +18,24 @@ item needs them, and published locally (sbt publishLocal). Each item lists them 
 1. OpenSearch translog over AspenLog ("plan 2")
    Gap: OpenSearch's translog writes local files, and its remote translog goes to an object store. A shard whose
    index lives in Aspen needs its translog in Aspen too, or a dead primary loses acknowledged writes.
-   Recommended fix: write and carry out the implementation plan for this project's first part, designed in
-   docs/superpowers/specs/2026-12-12-opensearch-translog-design.md. No plan exists yet: it was left until AspenLog
-   was built, so it could be written against the real API.
-   - First, before any engine code: check that Aspen and its dependencies load in an OpenSearch plugin. OpenSearch
-     refuses a plugin whose jars contain classes on its own classpath ("jar hell"). Aspen brings protobuf-java
-     (through ScalaPB) and Netty 4.2.19; OpenSearch ships protobuf-java 3.25.8 and Netty 4.2.20, and possibly
-     snakeyaml and BouncyCastle too. Build a minimal plugin zip with lucene-aspen in it, install it in an OpenSearch
-     3.10.1 node, and shade (rename) the clashing packages in the zip until it loads.
-   - Project setup mirroring lucene-aspen (sbt, Scala 3, CLAUDE.md, docs/Design.md, dated specs), depending on
-     lucene-aspen (sbt publishLocal) and OpenSearch 3.10.1, building a plugin zip.
-   - AspenTranslogManager: OpenSearch's TranslogManager over one AspenLog named "translog", keeping no local files.
-     It follows InternalTranslogManager method by method: add without waiting, sync waiting for durability,
-     persisted checkpoints, recovery and changes snapshots, trim markers, a global-checkpoint record per sync,
-     trimming by OpenSearch's deletion policy, stats.
-   - AspenEngine (InternalEngine with createTranslogManager overridden) and AspenEnginePlugin (an EnginePlugin
-     enabled by an index setting).
-   - Work-arounds for OpenSearch internals kept from plugins: reach InternalEngine's LocalCheckpointTracker by
-     reflection, and write a scratch local translog before each engine starts, because Store.trimUnsafeCommits
-     reads the global checkpoint from a local file (item 6 removes both).
+   Recommended fix: write and carry out the implementation plan for
+   docs/superpowers/specs/2026-12-13-translog-provider-design.md (which revises the 2026-12-12 translog spec). In order:
+   - Packaging check: a minimal plugin zip carrying lucene-aspen, installed in a distribution built from the fork's
+     lucene-on-aspen branch; shade clashing packages (protobuf-java, Netty, possibly others) until it loads.
+   - OpenSearch (branch lucene-on-aspen): EnginePlugin.getTranslogProvider, a provider that creates a shard's
+     TranslogManager (with a persisted-sequence-number consumer), reads its last synced global checkpoint and starts a
+     new history; every local translog-file call site routed through it; today's behaviour as the default provider.
+     Written to OpenSearch's contribution standards, with tests.
+   - Project setup mirroring lucene-aspen (sbt, Scala 3), depending on lucene-aspen and the branch's 3.11.0-SNAPSHOT,
+     building the plugin zip.
+   - AspenEnginePlugin (final index setting; refuses replicas and resize until items 2 and 3), AspenTranslogProvider
+     and AspenTranslogManager over one AspenLog named "translog", keeping no local files, on stock InternalEngine.
    - Tested at the engine level on an in-memory Aspen system: index with Durability.REQUEST, crash the engine
      without a flush, open a new engine once the lease expires, check every acknowledged operation is recovered
      and the old engine can neither append nor commit.
-   Needs from lucene-aspen: probably nothing. AspenLog already has enqueue (positions at once, durability later),
-   read, readAt, start, end and trimBefore. One open choice: OpenSearch's rollTranslogGeneration starts a new
-   segment in the spec, and AspenLog has no call for that; either ask for a small AspenLog.roll() or make rolling do
-   nothing, since trimming is by position.
+   Needs from lucene-aspen: Lucene 10.6.1 (follows the fork); a read-only view of a log that needs no write.lock
+   (history id, start, end, settled reads, reading from the first record starting in a given segment), since
+   OpenSearch reads the global checkpoint before the engine takes the lock. No AspenLog.roll(): rolling does nothing.
    Longer term, a client-only Aspen artifact (without server dependencies such as RocksDB) would shrink what the
    plugin bundles and shades; that change would be in Aspen.
 
@@ -120,15 +112,9 @@ item needs them, and published locally (sbt publishLocal). Each item lists them 
    for remote mode and a size limit for mirror mode built on it; an off-heap block cache. All are library work
    listed in lucene-aspen's own Todo.txt.
 
-6. Upstream OpenSearch changes, replacing the plugin's work-arounds
-   Gap: items 1 and 3 work around internals OpenSearch keeps from plugins. Reflection and a scratch local translog
-   are fragile across OpenSearch versions, and a replica mode built outside OpenSearch must track its internals.
-   Recommended fix: propose upstream, together, once items 1 to 3 work:
-   - A protected accessor for InternalEngine's LocalCheckpointTracker, or a persisted-seqno consumer passed to
-     createTranslogManager.
-   - A TranslogManager hook for the global checkpoint, so Store.trimUnsafeCommits does not read a local translog
-     file.
-   - A replica mode for directories that share the primary's index (item 3), so copy-free replicas are a supported
-     configuration rather than a plugin's engine.
-   Then remove the reflection and the scratch translog from this project.
+6. Propose the fork's OpenSearch changes upstream
+   Gap: the plugin runs only on the fork's lucene-on-aspen branch, which must be rebased on each upstream release.
+   Recommended fix: once items 1 to 3 work, propose upstream the extension points made on the branch: the translog
+   provider (item 1) and the replica mode for a store shared with the primary (item 3), each as its own pull request
+   with its tests and CHANGELOG entry. Then target a stock OpenSearch release that includes them.
    Needs from lucene-aspen: nothing.
