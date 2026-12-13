@@ -31,8 +31,8 @@ same change. A part that is designed but not yet built is marked as planned ther
 - No work-arounds for internals OpenSearch keeps from plugins: change OpenSearch instead. Each change is a general
   extension point that fits OpenSearch's architecture (as `EnginePlugin`'s hooks are resolved in `EngineConfigFactory`
   and carried on `EngineConfig`), behaves exactly as before for indices that do not use it, and meets OpenSearch's
-  contribution standards (spotless, javadoc, `@ExperimentalApi` on new API, tests in its own suites, a `CHANGELOG.md`
-  entry), so it can be proposed upstream as is
+  contribution standards (spotless, javadoc, `@ExperimentalApi` on new API, tests in its own suites), so it can be
+  proposed upstream as is
 - `InternalTranslogManager`, `Translog`, `InternalEngine` and `IndexShard` are the reference for translog and engine
   behaviour; OpenSearch's `TranslogTests`, `InternalEngineTests` and `EngineTestCase` for what to test
 - The plugin zip carries this project's jars, lucene-aspen, Aspen and their dependencies, never OpenSearch's or

@@ -75,7 +75,8 @@ package-private.
   the same branch.
 - **OpenSearch's standards.** The OpenSearch change follows OpenSearch's contribution rules, so it can be proposed
   upstream unchanged: `spotless` formatting, javadoc on public types, `@ExperimentalApi` on the new API (as the recent
-  `EnginePlugin` hooks are), unit tests in OpenSearch's own suites, a `CHANGELOG.md` entry.
+  `EnginePlugin` hooks are), unit tests in OpenSearch's own suites. (OpenSearch stopped using `CHANGELOG.md` in 3.6;
+  the change's description goes in its pull request.)
 - **lucene-aspen** stays agnostic of its users; its changes follow its `CLAUDE.md` (tests, `docs/Design.md`) and are
   published with `sbt publishLocal`. Lucene's version follows OpenSearch's: 10.6.1 in both projects.
 - **Classloaders.** Plugin classes live in their own classloader: nothing package-private in OpenSearch is used from
@@ -249,8 +250,9 @@ Made there as general library features, following its `CLAUDE.md`, with its test
   `AspenDirectory`, opens the `translog` log under the history id `uuid` (or a new UUID, `UUIDs.randomBase64UUID()`, as
   OpenSearch does), appends one global-checkpoint record holding `gcp` and `term`, trims everything before it (so a
   history whose id was given and is already stored, as on some snapshot restores, also starts empty), and releases the
-  lock, which releases the fence so the engine's `IndexWriter` takes it at once. If a crashed writer still holds the
-  lock, this waits for its lease, as an engine start would. Decided over an earlier draft in which this wrote nothing
+  lock, which releases the fence so the engine's `IndexWriter` takes it at once. If a crashed writer's lease still
+  holds the lock, this fails `LockObtainFailedException` at once, as an engine start would (OpenSearch fails the
+  recovery and retries the shard's allocation). Decided over an earlier draft in which this wrote nothing
   and readers fell back to the commit's local checkpoint: that fallback could over-report the global checkpoint when a
   given UUID matched a stale history in the log.
 
@@ -265,6 +267,11 @@ As in the 12-12 spec's "`AspenTranslogManager`" section, with these changes:
   the last synced value in memory for `getLastSyncedGlobalCheckpoint`.
 - **Rolling:** `rollTranslogGeneration` does nothing and `shouldRollTranslogGeneration` is false. Trimming is by
   position, and a `Location`'s generation is the log segment, so no `AspenLog.roll()` is asked for.
+- **Retention:** the log is trimmed before the first retained op with `seqNo > min(the deletion policy's
+  getLocalCheckpointOfSafeCommit(), setMinSeqNoToKeep's value)`, never past a position an open snapshot is reading.
+  The deletion policy's retention by size and age is not applied: `TranslogDeletionPolicy` exposes it only through
+  `minTranslogGenRequired`, over local reader files, and with soft deletes (always on) OpenSearch ignores those
+  deprecated settings anyway. A plugin's custom deletion policy is therefore not supported with this provider.
 - **No scratch translog** and no engine subclass.
 
 ### Binding and fencing
@@ -288,7 +295,7 @@ interfere with a writer.
     `AspenDirectory` instance once the lease expires, check every acknowledged operation is recovered, the persisted and
     global checkpoints are right, and the old engine can neither append nor commit.
   - `createNewHistory` then `readLastSyncedGlobalCheckpoint`: a new UUID, a given UUID already stored (the history
-    starts empty, at the given checkpoint), a lock held by a crashed writer (waits for the lease); reads with no log,
+    starts empty, at the given checkpoint), a lock held by a crashed writer (fails until its lease expires); reads with no log,
     another history, and after trims.
   - Both durability modes; the plugin's refusals (replicas, resize) and the final setting.
   - The plugin zip loads into a node built from the branch (the packaging check above, kept repeatable).

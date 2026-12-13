@@ -116,5 +116,5 @@ item needs them, and published locally (sbt publishLocal). Each item lists them 
    Gap: the plugin runs only on the fork's lucene-on-aspen branch, which must be rebased on each upstream release.
    Recommended fix: once items 1 to 3 work, propose upstream the extension points made on the branch: the translog
    provider (item 1) and the replica mode for a store shared with the primary (item 3), each as its own pull request
-   with its tests and CHANGELOG entry. Then target a stock OpenSearch release that includes them.
+   with its tests. Then target a stock OpenSearch release that includes them.
    Needs from lucene-aspen: nothing.
