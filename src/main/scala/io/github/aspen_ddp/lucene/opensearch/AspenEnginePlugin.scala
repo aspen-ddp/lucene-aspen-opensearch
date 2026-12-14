@@ -3,6 +3,7 @@ package io.github.aspen_ddp.lucene.opensearch
 import org.opensearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata}
 import org.opensearch.common.settings.Setting
 import org.opensearch.index.{IndexModule, IndexSettings}
+import org.opensearch.index.shard.IndexSettingProvider
 import org.opensearch.index.translog.TranslogProvider
 import org.opensearch.plugins.{EnginePlugin, Plugin}
 
@@ -17,6 +18,10 @@ class AspenEnginePlugin extends Plugin with EnginePlugin:
   override def getSettings: java.util.List[Setting[?]] =
     Collections.singletonList[Setting[?]](AspenEnginePlugin.Enabled)
 
+  /** Makes `index.aspen.enabled` select the `aspen` store type, see `AspenStoreSettings` */
+  override def getAdditionalIndexSettingProviders: java.util.Collection[IndexSettingProvider] =
+    Collections.singletonList(AspenStoreSettings.provider)
+
   /** Refuses a shrink, split or clone target: `index.resize.source.uuid` is added to the new index's settings after the
     * request's settings are validated, so no setting validator sees it, but `MetadataCreateIndexService` creates a
     * temporary `IndexService` from the final settings (through `IndicesService`, which calls this) before it publishes
@@ -24,6 +29,7 @@ class AspenEnginePlugin extends Plugin with EnginePlugin:
     */
   override def onIndexModule(indexModule: IndexModule): Unit =
     val settings = indexModule.getSettings
+    AspenStoreSettings.check(settings)
     if AspenEnginePlugin.Enabled.get(settings) && IndexMetadata.INDEX_RESIZE_SOURCE_UUID.get(settings).nonEmpty then
       throw new IllegalArgumentException(AspenEnginePlugin.ResizeMessage)
 
