@@ -272,7 +272,10 @@ Target side (`PeerRecoveryTargetService`, `RecoveryTarget`, `IndexShard`), for a
   (`IllegalStateException`): the source never sends them, and a mismatch must fail loudly rather than delete.
 - `finalizeRecovery` does not flush or roll/trim the translog.
 - The replica allocator's store listing (`TransportNodesListShardStoreMetadata`) reads local files, finds none and
-  matches nothing: replicas are placed by deciders alone. Correct for a shared store; no change.
+  matches nothing: replicas are placed by deciders alone. Correct for a shared store; no change. (Superseded: matching
+  nothing also meant a restarted node's replica waited out the whole node-left delay, and the listing created an empty
+  local `index` directory. The fork now never delays shared-store replicas, leaves them to the shards allocator and
+  lists them empty without touching the disk; see `docs/Design.md`, "OpenSearch fork".)
 
 ### Promotion (fork and plugin)
 

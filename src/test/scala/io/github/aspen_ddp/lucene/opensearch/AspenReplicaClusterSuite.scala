@@ -89,19 +89,14 @@ class AspenReplicaClusterSuite extends AspenOpenSearchSuite:
     else
       Seq.empty
 
-  /** No node keeps a file in a local `index` or `translog` directory for any shard of `index`; with `noDirs`, no node
-    * has either directory at all. A restarted node may have an empty `index` directory: the replica allocator's store
-    * listing (`TransportNodesListShardStoreMetadata`) opens an `FSDirectory` on it for a shard the node does not hold,
-    * which creates it
-    */
-  private def assertNoLocalShardData(cluster: TestCluster, index: String, noDirs: Boolean = false): Unit =
+  /** No node has a local `index` or `translog` directory for any shard of `index`, not even an empty one */
+  private def assertNoLocalShardData(cluster: TestCluster, index: String): Unit =
     val shards = cluster.state.metadata.index(index).getNumberOfShards
     for node <- cluster.running; shard <- 0 until shards; path <- cluster.shardPaths(node, index, shard) do
       for dir <- Seq("index", "translog") do
         withClue(s"$index[$shard]'s $dir on ${cluster.nodeName(node)}: "):
           filesUnder(path.resolve(dir)) shouldBe empty
-          if noDirs then
-            Files.exists(path.resolve(dir)) shouldBe false
+          Files.exists(path.resolve(dir)) shouldBe false
 
   private def openAspenIndex(name: String): Try[AspenIndex] =
     Try(Await.result(AspenIndex.open(client, name)(using executionContext), 30.seconds))
@@ -132,7 +127,7 @@ class AspenReplicaClusterSuite extends AspenOpenSearchSuite:
         info(s"round $round: replicas converged ${(System.nanoTime() - refreshed) / 1000000} ms after the primary")
         count(cluster, "seen", "_replica") shouldBe expected
         Thread.sleep(2000 - (System.nanoTime() - refreshed) / 1000000 max 0)
-      assertNoLocalShardData(cluster, "seen", noDirs = true)
+      assertNoLocalShardData(cluster, "seen")
       succeed
 
   atest("a refresh=true write is visible on the primary at once and on replicas within two refresh intervals"):
@@ -167,10 +162,9 @@ class AspenReplicaClusterSuite extends AspenOpenSearchSuite:
 
   atest("a replica node restart recovers the replica without writing"):
     withCluster(3, replicaOptions): cluster =>
-      // No delayed allocation: the replica allocator matches a returning node by the shard files it lists locally,
-      // and a node keeps none for an Aspen shard, so the delay (a minute by default) would run out in full before
-      // the replica is allocated, though nothing would be copied to any node
-      create(cluster, "restart", aspenIndex("index.unassigned.node_left.delayed_timeout" -> "0"))
+      // The default delayed allocation (a minute) does not apply: OpenSearch never delays a SHARED_STORE replica, as
+      // no node keeps data of its own to come back for
+      create(cluster, "restart", aspenIndex())
       indexDocs(cluster, "restart", 0, 100, WriteRequest.RefreshPolicy.WAIT_UNTIL)
       cluster.client().admin().indices().prepareFlush("restart").setForce(true).setWaitIfOngoing(true).get()
       val manager = cluster.clusterManager
@@ -183,7 +177,9 @@ class AspenReplicaClusterSuite extends AspenOpenSearchSuite:
 
       def restarted(how: String)(restart: => Unit): Unit =
         restart
-        cluster.waitForGreen("restart")
+        val rejoined = System.nanoTime()
+        cluster.waitForGreen("restart", 20.seconds)
+        info(s"after the $how restart, green ${(System.nanoTime() - rejoined) / 1000000} ms after the node rejoined")
         replicaNodes(cluster, "restart") should contain(node)
         eventually(5.seconds, s"the $how replica's count"):
           countOn(cluster, "restart", node) == 100

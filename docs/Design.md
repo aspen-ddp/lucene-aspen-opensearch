@@ -137,6 +137,19 @@ item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   engine's `segments` uses, is `protected final`, and `CompletionStatsCache` (its constructor and `get`) is public, both
   `@ExperimentalApi`, so an engine from an `EngineFactory` outside OpenSearch's engine package (`AspenReplicaEngine`)
   reports segments and completion stats with OpenSearch's own code. Behaviour is unchanged.
+- **Replica allocation for shared stores (implemented):** OpenSearch's replica allocator places a replica on the node
+  whose local files best match the primary's, and when a node leaves it delays its replicas
+  (`index.unassigned.node_left.delayed_timeout`, a minute by default) so the node can rejoin and reuse its copy; the
+  delay ends early only for a node whose listed files match. A shared-store copy keeps no files on any node, so a
+  restarted node never matched and its replica waited out the full delay. For `SHARED_STORE` indices,
+  `UnassignedInfo.getNodeLeftDelayedTimeout` is zero whatever the settings (a replica whose node leaves is never marked
+  delayed, and no delayed-allocation reroute is scheduled for it), and `ReplicaShardAllocator` is not responsible for
+  their replicas (a new `isResponsibleFor(shard, allocation)`, also used by the batch allocator and its timeout path)
+  and never cancels their recoveries for a better match, so it lists no stores for them and leaves them to the shards
+  allocator, which places them on any eligible node at once. The store listing behind it
+  (`TransportNodesListShardStoreMetadataHelper`) answers an empty listing for a shared-store shard without opening the
+  shard's local path, where reading the store used to create an empty `index` directory. Other indices behave as
+  before.
 
 ## The translog (implemented)
 
