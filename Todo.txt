@@ -36,10 +36,11 @@ locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen"
      Aspen system. Until then the plugin-load check proves only that the bundled classes load (LinkageCheck loads a
      class of each bundled library): native libraries (zstd-jni, taken from OpenSearch's lib/, and Netty's native
      transports) and runtime permissions are untested until this item runs the plugin against a real Aspen system.
-   Needs from lucene-aspen: a shared scheduler. Each AspenDirectory starts its own lease-renewal thread, and each
-   writer its own reclaimer; a node serving hundreds of shards (primaries and replicas) would run hundreds of
-   threads. Let DirectoryOptions take a shared ScheduledExecutorService. Leases stay per index (they live in each
-   index's own tree). AspenIndex create, open and delete, and the shared block cache, already cover the rest.
+   Needs from lucene-aspen: done. DirectoryOptions.lockWait makes obtainLock wait out a lock held under another
+   instance's unexpired lease, and every lease is now renewed on one shared timer per process (a node serving hundreds
+   of shards runs one renewal thread, not hundreds). The reclaimer already ran on a shared timer. Leases stay per
+   index (they live in each index's own tree). AspenIndex create, open and delete, and the shared block cache,
+   already cover the rest.
 
 2. Copy-free replicas and primary promotion in OpenSearch
    Gap: OpenSearch's replicas copy segments from the primary (segment replication) or re-index (document
