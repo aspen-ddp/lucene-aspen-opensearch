@@ -143,6 +143,8 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
       // shards' primary term was raised by the crash
       waits should not be empty
       waits.max should be < restartOptions.lockWait / 2
+      // and the restart did not wait out the lease: green came before the crashed node's lease could have expired
+      sinceCrash should be < (restartOptions.leaseExpiry - restartOptions.leaseRenewInterval)
       // and no allocation of the restarted node's shards failed
       failedAllocations.asScala.toSeq shouldBe empty
 

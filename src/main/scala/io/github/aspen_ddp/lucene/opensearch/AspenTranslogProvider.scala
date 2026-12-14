@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenLog, AspenLogReader, LogOptions, LogPosition}
-import org.apache.lucene.store.FilterDirectory
+import org.apache.lucene.store.{FilterDirectory, LockObtainFailedException}
 import org.opensearch.common.UUIDs
 import org.opensearch.core.index.shard.ShardId
 import org.opensearch.index.store.Store
@@ -37,13 +37,16 @@ final class AspenTranslogProvider(logOptions: LogOptions = LogOptions(), readWin
     * whose id was given and is already stored also starts empty. The directory's lock token is set to `primaryTerm`
     * first: a lock last taken at a higher term fails `LockSuperseded` at once, a lower one is taken at once, and at an
     * equal term a crashed writer's live lease on the lock is waited out for up to the directory's `lockWait`, then
-    * fails `LockObtainFailedException`
+    * fails `LockObtainFailedException`, as does a directory that refuses the token (one below its own)
     */
   override def createNewHistory(shard: ShardTranslogContext, initialGlobalCheckpoint: Long, primaryTerm: Long,
                                 translogUUID: String): String =
     val dir = aspenDirectoryOf(shard.store)
     val uuid = Option(translogUUID).getOrElse(UUIDs.randomBase64UUID())
-    dir.setLockToken(primaryTerm)
+    try dir.setLockToken(primaryTerm)
+    catch
+      case e: IllegalArgumentException =>
+        throw new LockObtainFailedException(s"cannot set the lock token to primary term $primaryTerm", e)
     val lock = dir.obtainLock(AspenDirectory.WriteLock)
     try
       val log = new AspenLog(dir, LogName, uuid, logOptions)

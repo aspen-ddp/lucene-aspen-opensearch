@@ -89,8 +89,9 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
   copied, and with request durability (`index.translog.durability: request`, the default) every acknowledged write is
   kept. The promoted replica's primary term is higher than the old primary's, so it takes the lock at once, without
   waiting for the crashed primary's lease (30 s by default); a primary that is alive but partitioned is fenced and its
-  next write fails. With no replica, the shard stays red until its node returns, as in stock OpenSearch (allocating it
-  on any node is `Todo.txt` item 1).
+  next write fails (with request durability; with `async`, writes it acknowledged since its last sync may be lost, as
+  for any async crash). With no replica, the shard stays red until its node returns, as in stock OpenSearch
+  (allocating it on any node is `Todo.txt` item 1).
 - **Losing a replica's node.** Nothing is rebuilt: there is no data to copy. A new replica is placed at once on any
   eligible node and opens the index. OpenSearch's delay for a node that left
   (`index.unassigned.node_left.delayed_timeout`), which lets a restarting node reuse its local copy, does not apply, and
@@ -753,17 +754,16 @@ different replication model" gives the operators' account of what this changes.
   a closed index's `NoOpEngine` (`ReadOnlyEngine` takes the lock), and a forced `allocate_empty_primary` or
   `allocate_stale_primary` (`Store.createEmpty` and `bootstrapNewHistory` run an `IndexWriter` before
   `createNewHistory`). `AspenRestartSuite` closes and reopens an index, and forces an empty primary on another node
-  after a crash, with no lock wait; lucene-aspen
-  takes the lock at once for a higher token, fencing a live holder, follows its old rules for an equal one, and fails
-  `LockSuperseded` (an `IOException`, so `EngineCreationFailureException` for an engine) for a lower one. A directory
-  refuses to lower its own token (`IllegalArgumentException`, also `EngineCreationFailureException`). What each case
-  becomes:
+  after a crash, with no lock wait. lucene-aspen takes the lock at once for a higher token, fencing a live holder,
+  follows its old rules for an equal one, and fails `LockSuperseded` (an `IOException`, so
+  `EngineCreationFailureException` for an engine) for a lower one. A directory refuses to lower its own token
+  (`IllegalArgumentException`, also `EngineCreationFailureException`). What each case becomes:
 
   | Case | Terms | Behaviour |
   |------|-------|-----------|
   | Promotion after the primary's node crashed | new > old | Takes the lock at once, then replays the translog |
   | Promotion while the old primary is alive but partitioned | new > old | Takes the lock at once; the old primary's next write fails `WriterFenced` and fails its engine |
-  | Primary allocated after a full cluster restart | new > old | Takes the lock at once; at an equal term it waits out the old lease |
+  | Primary allocated after a full cluster restart | new > old | Takes the lock at once (OpenSearch raises the term whenever it initializes a primary from unassigned) |
   | Relocation hand-off | equal | Source released the lock; target takes it at once |
   | Aborted hand-off, target died holding the lock | equal | Source waits out the target's lease (`lockWait`) |
   | Engine built from a stale cluster state | new < old | `EngineCreationFailureException` at once; the shard fails and the cluster manager acts on current state |
@@ -866,7 +866,17 @@ different replication model" gives the operators' account of what this changes.
   next write.
 - **Known limitations.**
   - A takeover at an equal primary term still waits for the old holder's lease: an aborted relocation hand-off whose
-    target died holding the lock, or a recovery at an unchanged term (up to `lockWait`, 35 s by default).
+    target died holding the lock (up to `lockWait`, 35 s by default).
+  - Authoritative cluster metadata with a primary term below the fence's token (a dangling-index import, or
+    `opensearch-node unsafe-bootstrap` / `detach-cluster` from a node with older metadata) makes the new primary fail
+    `LockSuperseded` at once. Each failed allocation re-initializes the shard and raises its term by 1
+    (`IndexMetadataUpdater.shardInitialized`), so the shard recovers by itself only if the gap is within
+    `index.allocation.max_retries` (5 by default). Otherwise repeat `POST _cluster/reroute?retry_failed=true` until the
+    term passes the fence. Before token ordering these cases recovered after the lease.
+  - Mixed versions: code from before token ordering rewrites a fence without its token (back to 0) when it takes or
+    releases the lock, so the order is enforced only once every node runs this plugin with its lucene-aspen. Upgrading
+    to this version needs a full-cluster restart, not a rolling one; while old and new nodes run together, takeovers are
+    not guaranteed to be ordered.
   - The old instance's lease stays until it expires, so files its readers have open are not freed early.
   - Replicas lag the primary by up to one refresh interval (plus the publish and the reader open), and a write with
     `refresh=true` or `wait_for` is not yet visible on replicas when it is acknowledged.
