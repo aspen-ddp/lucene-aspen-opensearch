@@ -28,7 +28,7 @@ OpenSearch's own, but several of them mean something different:
 | `number_of_replicas` | Extra copies of the data: more durability, more search capacity | Extra search-serving copies that read the one copy in place and stand by to take over; they add no durability |
 | When a write is acknowledged | After the primary and every in-sync replica have it (under segment replication, replicas write it to their translog without indexing it) | When the primary has it; replicas are off the write path. With `index.translog.durability: request`, an acknowledged write is in Aspen's durable log |
 | How a replica catches up | Re-indexes each operation, or copies each refresh's new segment files | Polls Aspen at the index's refresh interval (1 s by default) and opens the primary's latest refresh; nothing is copied |
-| When a `refresh=true` or `wait_for` write is visible on replicas | When acknowledged (document replication); at the replica's next segment copy (segment replication) | On the primary when acknowledged; on replicas at their next poll, up to one refresh interval later. Realtime get, multi get and term vectors go to the primary, so they always see it |
+| When a `refresh=true` or `wait_for` write is visible on replicas | When acknowledged (document replication); at the replica's next segment copy (segment replication) | On the primary when acknowledged; on replicas at their next poll, up to one refresh interval later (with `index.refresh_interval: -1` nothing polls, and replicas show the same point until an explicit `_refresh`). Realtime get, multi get and term vectors go to the primary, so they always see it |
 | Losing the primary's node | A replica is promoted at once; data is safe if a replica had it | A replica is promoted without copying data, once the failed primary's lease in Aspen lapses (30 s by default); with request durability (the default) every acknowledged write is kept. With no replica, the shard is red until the node returns |
 | Losing a replica's node | The replica is rebuilt elsewhere by copying the whole shard (after `index.unassigned.node_left.delayed_timeout`, a minute by default) | Nothing to rebuild: a new replica is placed at once and opens the data in Aspen. The node-left delay does not apply, and an explicit `index.unassigned.node_left.delayed_timeout` is ignored |
 | Moving a shard (reroute, allocation filters, rebalancing) | Copies the whole shard to the new node | Hands the serving role over without copying data; writes pause briefly at the handoff and are retried, not failed. Aspen places the data itself. Draining a node with an exclude filter moves no data |
@@ -44,7 +44,8 @@ replica is unassigned, which costs search capacity and failover time, not durabi
 primary and serves nothing, but its data in Aspen is intact.
 
 The mode is OpenSearch's `index.replication.type: SHARED_STORE`, selected automatically for `index.aspen.enabled`
-indices; setting another replication type on them is refused. Indices created with `index.aspen.enabled` before
+indices; setting another replication type on them is refused. An index template may leave the replication type out
+(the plugin adds it); a template that sets `SHARED_STORE` must also set `index.store.type: aspen`, or it is refused. Indices created with `index.aspen.enabled` before
 copy-free replicas existed must be reindexed. [The design document](docs/Design.md), "A different replication
 model", explains each difference and the known limitations.
 

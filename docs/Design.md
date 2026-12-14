@@ -199,13 +199,19 @@ item 3). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   ignoring `flushFirst` (the engine refuses flushes until its replay is done), as the interim engine of other resets
   delegates them; before the new engine exists (while it waits for `write.lock`) they are refused with
   `AlreadyClosedException`, as the interim engine refuses them, since the replica engine's commits are pinned by
-  nothing. The shard keeps the new engine as pending until the swap, and closing the shard closes it too: the replay
-  fails at its next operation, which the closed shard refuses (failing the new engine), and the close returns once the
-  new engine is closed and `write.lock` released. If the reset fails, the new engine is closed and the shard fails, as
-  before. In `IndexShard.relocated`, after operations are blocked and before the target is asked to become writeable, a
+  nothing. The new engine is created outside the shard's engine mutex, as its creation may wait out an old primary's
+  lease (up to `lockWait`), and closing the shard takes that mutex (on the cluster applier thread, among others): a
+  close during the creation does not wait for it, and the reset closes the engine as soon as its creation returns,
+  releasing `write.lock`. Once created, the shard keeps the new engine as pending until the swap, and closing the shard
+  closes it too: the replay fails at its next operation, which the closed shard refuses (failing the new engine), and
+  the close returns once the new engine is closed and `write.lock` released. If the reset fails, the new engine is
+  closed and the shard fails, as before. Outside a reset, a shared-store replica hands out no index commits or catalog
+  snapshots (`AlreadyClosedException`): nothing takes them from it (it lists no files, recovery copies none, snapshots
+  run on primaries), and nothing would pin the commits of the index it reads. In `IndexShard.relocated`, after operations are blocked and before the target is asked to become writeable, a
   shared-store primary flushes and swaps its engine for a `ReadOnlyEngine` on its newest commit, releasing `write.lock`,
   so the target takes it without waiting. If the hand-off fails after the release, the source reopens a writeable engine
-  while operations are still blocked, and fails the shard if it cannot (the target took the lock). The target activates
+  while operations are still blocked, and fails the shard if it cannot (the target took the lock); the reopen goes
+  through the same reset, its `ReadOnlyEngine` serving meanwhile, so a close does not wait for its lock wait either. The target activates
   with the old primary's context: its own entry becomes the one replicated copy, its local checkpoint there is raised to
   the global checkpoint it knows of, it creates the lease of its own allocation, and that lease counts as current while
   the routing table still names the old primary.
@@ -238,7 +244,8 @@ item 3). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
 
 Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In short:
 
-- The engine is OpenSearch's own `InternalEngine`. `AspenEnginePlugin` returns an `AspenTranslogProvider` when the final
+- The engines come from `AspenEngineFactory`: `AspenPrimaryEngine` (an `InternalEngine` that publishes each refresh) on
+  a primary, `AspenReplicaEngine` on a read-only replica. `AspenEnginePlugin` returns an `AspenTranslogProvider` when the final
   index setting enabling Aspen is set; the provider creates an `AspenTranslogManager` for the shard's `AspenDirectory`,
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
   taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. The plugin
@@ -437,6 +444,10 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   `index.aspen.enabled`. `AspenDirectoryFactory.isStoreShared` is true, which OpenSearch's `IndexModule` requires for
   `SHARED_STORE` (and the reverse). The fork's `MetadataCreateIndexService.updateReplicationStrategy` keeps a
   `SHARED_STORE` the provider added, so the cluster default `cluster.indices.replication.strategy` does not replace it.
+  Templates: a template that omits the replication type works, the provider adding `SHARED_STORE` when an index is
+  created from it. A template that sets `index.replication.type: SHARED_STORE` without `index.store.type: aspen` is
+  refused: template validation builds its temporary index without the plugin's provider, so the store type is
+  OpenSearch's default, which is not shared, and `IndexModule` refuses `SHARED_STORE` on it.
 - **Node settings (implemented).** All node-scoped, not dynamic (`AspenNodeSettings`):
   - `aspen.client.config`: path of an Aspen client config file, as Aspen's command-line client takes, under the
     node's config directory: relative paths resolve against it, and a path outside it (absolute, or escaping it with
@@ -623,7 +634,7 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   failed shard, restores it under a new name and requires the restored index green, `aspen` and `SHARED_STORE`, with
   every document found on its primaries and its replicas, no local `index` or `translog` directory, and a write
   accepted, then deletes it (and later requires the cleaner's log line for it too). It checks that quiche is loaded
-  (and reports epoll and zstd-jni), deletes the index, waits for its
+  (and reports epoll and zstd-jni), deletes the original index, waits for its
   `aspen_deletions` entry to appear in the cluster state API (or for the cleaner's `deleted the Aspen indexes of index
   [<uuid>]` log line, should the deletion finish between two polls) and then to go, and requires that log line; it
   fails if the index's UUID could not be read, as every check matching on it would then pass vacuously. It fails on any
@@ -718,7 +729,8 @@ account of what this changes.
   `OpenSearchDirectoryReader.wrap`), warms it with the config's warmer, and is what both searcher scopes use; the
   config's internal refresh listeners are wired on it, as `NRTReplicationEngine` wires them (the external ones, for
   `wait_for` refreshes, are the primary's concern). `refreshNeeded` is always true, so the scheduled refresh polls Aspen
-  through `maybeRefresh` (non-blocking); `refresh(source)` refreshes blocking, which the fork's forced sync of a
+  through `maybeRefresh` (which skips the poll if a refresh is already running; the refresh itself does blocking Aspen
+  I/O); `refresh(source)` refreshes blocking, which the fork's forced sync of a
   shared-store recovery target relies on. Each new reader fast-forwards a `LocalCheckpointTracker` to the local
   checkpoint (and max sequence number) of its user data (`CheckpointUserData.decode`), never backwards; the persisted
   checkpoint is the processed one, as the data is durable in Aspen, and `getSeqNoStats` reports both. The last synced
@@ -741,7 +753,9 @@ account of what this changes.
   refresh on the primary at time t is published at t plus the publish, and a replica shows it at its next poll: up to
   one refresh interval behind the primary, plus the publish and the reader's open (`AspenReplicaClusterSuite`: every
   replica within two intervals). An explicit `_refresh` reaches replicas too (the refresh action stays
-  `FULL_REPLICATION`), as does the forced refresh at the end of a replica's recovery.
+  `FULL_REPLICATION`), as does the forced refresh at the end of a replica's recovery. With `index.refresh_interval: -1`
+  nothing polls: replicas keep showing the same point until an explicit `_refresh` (or a recovery's forced refresh),
+  however far the primary has gone.
 - **Refresh semantics (implemented).** A write with `refresh=true` or `refresh=wait_for` is searchable on the primary
   when it is acknowledged, and on replicas at their next poll, as under OpenSearch's segment replication: replicas get
   no post-write refresh (they receive no operations), and `wait_for` waits on the primary's refresh listeners only.
@@ -775,8 +789,8 @@ account of what this changes.
   `lockWait`. A target that took the lock releases it when its shard closes; one whose node died holds it until its
   lease expires, which `lockWait` (lease plus a renewal interval) waits out. If the source cannot take the lock in
   time, it fails its shard, which is reallocated and recovers from Aspen; nothing acknowledged is lost either way, as
-  every acknowledged write is in the shared translog. A target that took the lock and is still alive is fenced out
-  when the source takes it over. `AspenRelocationSuite` covers a primary moved under indexing (every acknowledged write
+  every acknowledged write is in the shared translog. A target that took the lock but lost its lease (dead, or cut off
+  from Aspen) is fenced out when the source takes it over. `AspenRelocationSuite` covers a primary moved under indexing (every acknowledged write
   kept, no failed request, each of the target's two lock waits under a second, measured at 0-1 ms; the move takes about
   2 s), a replica moved without the Aspen file table changing or any node taking `write.lock`, a node drained by an
   exclude filter, a hand-off cut short while the target holds `write.lock` (its node dies; the source's fence waits out

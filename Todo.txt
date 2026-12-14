@@ -65,5 +65,8 @@ sequence-number checkpoints), carried in the point's SegmentInfos, which the che
    Recommended fix: propose upstream the extension points made on the branch: the translog provider, the remote data
    location of a store, and the shared-store replication type with its recovery, promotion, relocation and
    allocation changes (all built; docs/Design.md, "OpenSearch fork"), each as its own pull request with its tests.
+   In those pull requests: move the StoreStats wire gate (the local size, gated on Version.V_3_11_0 on the branch) to
+   the version the change lands in, and call out that index.unassigned.node_left.delayed_timeout is ignored for
+   SHARED_STORE indices.
    Then target a stock OpenSearch release that includes them.
    Needs from lucene-aspen: nothing.
