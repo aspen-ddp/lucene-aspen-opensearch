@@ -89,7 +89,7 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
   copied, and with request durability (`index.translog.durability: request`, the default) every acknowledged write is
   kept. Until `Todo.txt` item 1, a crashed primary's lock is taken only once its
   lease lapses (30 s by default), during which the shard takes no writes; searches keep being served. With no replica,
-  the shard stays red until its node returns, as in stock OpenSearch (allocating it on any node is also item 1).
+  the shard stays red until its node returns, as in stock OpenSearch (allocating it on any node is item 2).
 - **Losing a replica's node.** Nothing is rebuilt: there is no data to copy. A new replica is placed at once on any
   eligible node and opens the index. OpenSearch's delay for a node that left
   (`index.unassigned.node_left.delayed_timeout`), which lets a restarting node reuse its local copy, does not apply, and
@@ -126,7 +126,7 @@ Route B needs seams OpenSearch keeps from plugins: on stock OpenSearch the trans
 local translog file, and copy-free replicas could not be built cleanly at all. Changes to OpenSearch are made on its
 branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
 OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
-item 3). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
 
 - **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
   a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,
@@ -878,7 +878,7 @@ account of what this changes.
 ## Open work
 
 See `Todo.txt`, in priority order (copy-free replicas, promotion and relocation, its first item, are implemented: see
-above): failover in seconds (with a lost primary allocated on any node), caches and prewarming, and upstream OpenSearch
+above): failover in seconds, a lost primary allocated on any node, caches and prewarming, and upstream OpenSearch
 changes. Each item lists what it needs from lucene-aspen.
 
 A node creating many Aspen shards in one cluster state can still lag: `newDirectory`'s bounds are per shard (2 s for

@@ -17,8 +17,8 @@ docs/Design.md, "The translog"); the store plugin (an AspenDirectory per shard o
 that reopen the shard's Aspen index, index deletion by the cluster manager; "The store plugin"); and copy-free
 replicas, promotion and relocation (the fork's SHARED_STORE replication type, replicas over AspenNrtReaderManager, a
 promoted replica or relocation target taking write.lock and replaying the shared translog; "Copy-free replicas,
-promotion and relocation"), run against a real Aspen system with a replica (scripts/check-plugin-aspen.sh). Item 1
-closes the failover gap. Items 2 and 3 are performance and long-term cleanup. lucene-aspen stays agnostic of its
+promotion and relocation"), run against a real Aspen system with a replica (scripts/check-plugin-aspen.sh). Items 1
+and 2 close the failover gap. Items 3 and 4 are performance and long-term cleanup. lucene-aspen stays agnostic of its
 users: changes it needs for an item are made there when the item needs them, and published locally (sbt
 publishLocal). Each item lists them under "Needs from lucene-aspen". Copy-free replicas needed one, made without a
 stored format change: AspenNrtPublisher takes optional user data for each published point (the primary term and
@@ -27,28 +27,30 @@ sequence-number checkpoints), carried in the point's SegmentInfos, which the che
 1. Writer failover in seconds
    Gap: a crashed writer's write.lock can be taken only once its lease expires (leaseExpiry, 30 s by default);
    OpenSearch promotes a replica in seconds.
-   Recommended fix: a takeover that does not wait for the lease, used when OpenSearch's cluster manager promotes a
-   replica: it has already decided the primary failed, and bumps the primary term. In lucene-aspen a takeover bumps
-   the fence's epoch, and every metadata-changing writer transaction, reclaimer pass, NRT publish and log append
-   takes a shared revision lock on the fence at the revision its own takeover committed at, so the old writer's later
-   writes are refused whatever its state. Waiting for the lease protects only a live writer's liveness, not the
-   data: breaking the lock is safe for data, and cuts off a writer that was in fact alive (its in-flight appends fail
-   and are never acknowledged). The shared-store promotion (docs/Design.md, "Promotion" under "Copy-free replicas,
-   promotion and relocation") then breaks the lock instead of waiting, and takes it.
-   A planned handoff needs nothing new: a writer that closes its directory releases the fence, so the next writer
-   does not wait out the lease. Relocation already works so: the source releases write.lock before the target takes it.
-   Allocate a lost primary on any node, too. With no replicas, a node's loss leaves its Aspen shards red, as in
-   stock OpenSearch: the primary allocator places a primary only where a copy is recorded (the node's REMOTE shard
-   state). Every node can open the shard's Aspen index, so the primary could be allocated on any node with a client,
-   breaking the dead node's lock as above. Needs an OpenSearch extension point for primary allocation of indices
-   whose data is remote (made in the fork, as the data-location one was), and makes OpenSearch's local shard-state
-   file unnecessary for Aspen shards.
-   Needs from lucene-aspen: AspenDirectory.breakLock(name), overwriting the fence with the next epoch, marked
-   released, at the revision read, without the lease check; a normal obtainLock then succeeds at once. The old
-   instance's lease stays until it expires, so files its readers have open are not freed early. Forced
-   AspenIndex.delete already fences a live writer the same way. Tests and lucene-aspen's Design.md go with it.
+   Recommended fix: takeovers ordered by OpenSearch's primary term. When the cluster manager promotes a replica it has
+   already decided the primary failed, and bumps the primary term. The fence stores a fencing token, and the plugin
+   sets each shard's directory's token to the shard's primary term before taking write.lock: a takeover with a higher
+   token than the fence's does not wait for the lease, one with a lower token is refused at once, and an equal one
+   follows today's rules (released, or the lease expired). Breaking a live writer's lock is safe for data: every
+   metadata-changing writer transaction, reclaimer pass, NRT publish and log append takes a shared revision lock on
+   the fence at the revision its own takeover committed at, so the old writer's later writes are refused and never
+   acknowledged. A planned handoff (relocation) keeps the term and needs nothing new: the source releases write.lock
+   before the target takes it. Designed in docs/superpowers/specs/2026-12-14-writer-failover-design.md.
+   Needs from lucene-aspen: a fencing token stored in the fence (a new FenceState field, 0 for existing fences), set
+   per AspenDirectory, and ordering every obtainLock as above; a lower token fails at once, without lockWait. The old
+   instance's lease stays until it expires, so files its readers have open are not freed early. Tests and
+   lucene-aspen's Design.md go with it.
 
-2. Caches and prewarming
+2. Allocate a lost primary on any node
+   Gap: with no replicas, a node's loss leaves its Aspen shards red, as in stock OpenSearch: the primary allocator
+   places a primary only where a copy is recorded (the node's REMOTE shard state). Every node can open the shard's
+   Aspen index, so the primary could be allocated on any node with a client.
+   Recommended fix: an OpenSearch extension point for primary allocation of indices whose data is remote (made in the
+   fork, as the data-location one was). The new primary is allocated with a higher primary term, so it takes over the
+   dead node's write.lock at once (item 1). Makes OpenSearch's local shard-state file unnecessary for Aspen shards.
+   Needs from lucene-aspen: nothing beyond item 1.
+
+3. Caches and prewarming
    Gap: OpenSearch serves from local disk (its hot tier) and caches remote data on disk (its warm tier).
    lucene-aspen's mirror mode is the counterpart of the hot tier and its remote mode of the warm tier, but its block
    cache is on-heap only, mirror mode copies whole indexes with no size limit, and a refresh can start with a burst
@@ -60,7 +62,7 @@ sequence-number checkpoints), carried in the point's SegmentInfos, which the che
    for remote mode and a size limit for mirror mode built on it; an off-heap block cache. All are library work
    listed in lucene-aspen's own Todo.txt.
 
-3. Propose the fork's OpenSearch changes upstream
+4. Propose the fork's OpenSearch changes upstream
    Gap: the plugin runs only on the fork's lucene-on-aspen branch, which must be rebased on each upstream release.
    Recommended fix: propose upstream the extension points made on the branch: the translog provider, the remote data
    location of a store, and the shared-store replication type with its recovery, promotion, relocation and
