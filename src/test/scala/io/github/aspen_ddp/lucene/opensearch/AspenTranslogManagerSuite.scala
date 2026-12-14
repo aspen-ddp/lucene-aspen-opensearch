@@ -186,3 +186,48 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
         new Translog.NoOp(4, 9, "future term"))))
       manager.getTranslogLastWriteLocation shouldBe before
       manager.getTranslogStats.estimatedNumberOfOperations shouldBe 3
+
+  atest("a batch stays contiguous in the log while other threads add single ops"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        withEngine(dir): (fixture, engine) =>
+          val manager = engine.translogManager()
+          val stop = new AtomicBoolean(false)
+          val singles = (0 until 4).map: t =>
+            new Thread(() =>
+              var seqNo = 100000L * (t + 1)
+              while !stop.get() do
+                manager.add(new Translog.NoOp(seqNo, 1, "single"))
+                seqNo += 1
+            )
+          singles.foreach(_.start())
+          val batches =
+            try
+              (0 until 10).map: b =>
+                val ops = (0 until 100).map(i => new Translog.NoOp(b * 100L + i, 1, "batch"): Translog.Operation)
+                val locations = manager.add(java.util.List.of(ops*))
+                Thread.`yield`()
+                (ops.map(_.seqNo), locations.toSeq.map(TranslogRecords.position))
+            finally
+              stop.set(true)
+              singles.foreach(_.join(10000))
+          manager.syncTranslog()
+          // The log's records in order, with their positions
+          val reader = AspenLogReader.open(dir, AspenTranslogProvider.LogName).get
+          val cursor = reader.read(reader.start)
+          val logged =
+            try cursor.map((p, bytes) => (p, TranslogRecords.decode(bytes))).toVector
+            finally cursor.close()
+          assert(logged.exists { case (_, OpRecord(op)) => op.seqNo >= 100000; case _ => false },
+            "the other threads added nothing")
+          batches.foreach: (seqNos, positions) =>
+            val first = logged.indexWhere(_._1 == positions.head)
+            // Each op of the batch at its location, one after another: no record of anyone else between them
+            logged.slice(first, first + seqNos.size).map {
+              case (p, OpRecord(op)) => (p, op.seqNo)
+              case (p, other) => (p, -1L)
+            } shouldBe positions.zip(seqNos)
+          succeed
+    yield res

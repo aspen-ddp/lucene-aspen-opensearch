@@ -172,7 +172,9 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
       synced.size shouldBe 150
       lastSynced shouldBe 140
       synced.filterNot(found(engine, _)) shouldBe empty
-      // Unsynced ops may be lost, but only from the first one fenced on: batches commit in log order
+      // Unsynced ops may be lost, but only from the first one fenced on: batches commit in log order. This is the
+      // honest property, but probably never exercised by an actual loss: with linger 0 every batch commits long before
+      // the 1.5 s lease runs out, so all of them survive. It is not coverage of lost writes
       val survived = unsynced.sortBy(_._2).map((id, _) => found(engine, id))
       survived.dropWhile(identity).filter(identity) shouldBe empty
       // Docs 0 to 149 have seqNos 0 to 149, all synced

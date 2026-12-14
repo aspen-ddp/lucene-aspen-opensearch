@@ -114,7 +114,7 @@ object AspenTranslogProvider:
     */
   def lastSyncedGlobalCheckpoint(dir: AspenDirectory, translogUUID: String, source: String): Long =
     val reader = openReader(dir, translogUUID, source)
-    newestGlobalCheckpoint(reader).getOrElse:
+    newestGlobalCheckpoint(reader, source).getOrElse:
       throw new TranslogCorruptedException(source,
         s"history $translogUUID holds no global checkpoint record in [${reader.start}, ${reader.end})")
 
@@ -130,14 +130,20 @@ object AspenTranslogProvider:
   /** Reads the tail segment by segment, from the last back to the start's, stopping at the first segment in which a
     * record starts and whose records (up to where the later segment's were read from) hold a global-checkpoint record.
     * Only global-checkpoint records are decoded: the others, ops and chunks (a segment's first record may be a chunk in
-    * the middle of its set), are told apart by their type byte and skipped
+    * the middle of its set), are told apart by their type byte and skipped. A record of another format version or of
+    * an unknown type (or too short to have a header) fails `TranslogCorruptedException` naming `source`, where
+    * decoding it would have failed too
     */
-  private def newestGlobalCheckpoint(reader: AspenLogReader): Option[Long] =
+  private def newestGlobalCheckpoint(reader: AspenLogReader, source: String): Option[Long] =
     def lastIn(from: LogPosition, until: LogPosition): Option[Long] =
       val cursor = reader.read(from)
       try
         cursor
           .takeWhile((position, _) => Ordering[LogPosition].lt(position, until))
+          .tapEach: (position, bytes) =>
+            if !TranslogRecords.isKnownRecord(bytes) then
+              throw new TranslogCorruptedException(source, s"the record at $position is not a translog record of " +
+                s"format ${TranslogRecords.FormatVersion}")
           .collect { case (_, bytes) if TranslogRecords.isGlobalCheckpoint(bytes) => bytes }
           .foldLeft(Option.empty[Array[Byte]])((_, bytes) => Some(bytes))
           .map(TranslogRecords.decode)

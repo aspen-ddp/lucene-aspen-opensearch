@@ -92,6 +92,33 @@ class AspenTranslogProviderSuite extends AspenOpenSearchSuite:
           provider.readLastSyncedGlobalCheckpoint(shard.context, u) shouldBe 9
     yield res
 
+  atest("a record of another format version or an unknown type in the tail fails TranslogCorruptedException"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        withShard(dir): shard =>
+          def unknown(version: Byte, recordType: Byte) =
+            val bytes = gcp(5, 1)
+            bytes(0) = version
+            bytes(1) = recordType
+            bytes
+          writeHistory(dir, "u", Seq(gcp(3, 1), op(0)))
+          provider.readLastSyncedGlobalCheckpoint(shard.context, "u") shouldBe 3
+          // Skipped by type, never decoded, before the checkpoint record: still found
+          writeHistory(dir, "u", Seq(op(1)))
+          provider.readLastSyncedGlobalCheckpoint(shard.context, "u") shouldBe 3
+          writeHistory(dir, "u", Seq(unknown(9, 3)))
+          val version = intercept[TranslogCorruptedException](
+            provider.readLastSyncedGlobalCheckpoint(shard.context, "u"))
+          assert(version.getMessage.contains("aspen log translog of aspen-index"), version.getMessage)
+          assert(version.getMessage.contains("not a translog record of format 1"), version.getMessage)
+          writeHistory(dir, "v", Seq(gcp(3, 1), unknown(TranslogRecords.FormatVersion, 77)))
+          val recordType = intercept[TranslogCorruptedException](
+            provider.readLastSyncedGlobalCheckpoint(shard.context, "v"))
+          assert(recordType.getMessage.contains("not a translog record of format 1"), recordType.getMessage)
+    yield res
+
   atest("a lock held by a crashed writer fails, then succeeds once its lease expires"):
     for
       index <- newIndex()

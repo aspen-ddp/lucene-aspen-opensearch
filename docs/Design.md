@@ -142,7 +142,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     or a later writer appended after it. Any other chunk out of place is `TranslogCorruptedException`. Trimming never
     cuts inside a set (the log's end can fall between its batches; the target moves back to the op's first chunk),
     and the provider's tail walk decodes only global-checkpoint records, skipping the others by their type byte, so a
-    segment whose first record is a chunk in mid-set is read as any other. A snapshot checks the chunks of a set
+    segment whose first record is a chunk in mid-set is read as any other; a record of another format version or an
+    unknown type still fails it, as `TranslogCorruptedException`. A snapshot checks the chunks of a set
     before the next op it wants but does not put them together.
   - *Syncing.* A sync enqueues a global-checkpoint record (the engine's global checkpoint and primary term) after the
     ops it covers and waits until it is durable: batches commit in order, so the ops are too. When a record becomes

@@ -57,6 +57,10 @@ object TranslogRecords:
         val from = i * room
         encode(ChunkRecord(i, count, java.util.Arrays.copyOfRange(opRecord, from, math.min(from + room, opRecord.length))))
 
+  /** Whether `bytes` has a header of this format version and a known type, from its header alone */
+  def isKnownRecord(bytes: Array[Byte]): Boolean =
+    bytes.length >= 2 && bytes(0) == FormatVersion && bytes(1) >= TypeOp && bytes(1) <= TypeChunk
+
   /** Whether `bytes` is an op record, from its header alone */
   def isOp(bytes: Array[Byte]): Boolean = bytes.length >= 2 && bytes(0) == FormatVersion && bytes(1) == TypeOp
 
