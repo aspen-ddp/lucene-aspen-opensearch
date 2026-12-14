@@ -7,6 +7,7 @@ import io.github.aspen_ddp.lucene.IndexConfig
 import org.opensearch.common.settings.Settings
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.nio.file.Path
 import java.util.UUID
 
 class AspenNodeSettingsSuite extends AnyFunSuite:
@@ -45,3 +46,17 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
 
   test("the plugin registers the node settings"):
     assert(AspenNodeSettings.all.forall(AspenEnginePlugin().getSettings.contains))
+
+  test("clientConfigPath resolves a relative path against the config directory"):
+    val dir = Path.of("/srv/node/config")
+    val s = Settings.builder().put(AspenNodeSettings.ClientConfig.getKey, "aspen/client.yaml").build()
+    assert(AspenNodeSettings.clientConfigPath(s, dir) == dir.resolve("aspen/client.yaml"))
+    val abs = Settings.builder().put(AspenNodeSettings.ClientConfig.getKey, "/srv/node/config/c.yaml").build()
+    assert(AspenNodeSettings.clientConfigPath(abs, dir) == dir.resolve("c.yaml"))
+
+  test("clientConfigPath refuses a path outside the config directory, naming the setting"):
+    val dir = Path.of("/srv/node/config")
+    for v <- Seq("/etc/aspen.yaml", "../aspen.yaml", "a/../../aspen.yaml", ".") do
+      val s = Settings.builder().put(AspenNodeSettings.ClientConfig.getKey, v).build()
+      val e = intercept[IllegalArgumentException](AspenNodeSettings.clientConfigPath(s, dir))
+      assert(e.getMessage.contains("aspen.client.config"), v)

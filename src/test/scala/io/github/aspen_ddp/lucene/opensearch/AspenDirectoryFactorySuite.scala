@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, IndexConfig}
-import org.apache.lucene.store.{Directory, IOContext, NativeFSLockFactory}
+import org.apache.lucene.store.{ByteBuffersDirectory, Directory, FilterDirectory, IOContext, NativeFSLockFactory}
 import org.opensearch.cluster.metadata.IndexMetadata
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.util.io.IOUtils
@@ -11,8 +11,11 @@ import org.opensearch.index.IndexSettings
 import org.opensearch.index.shard.ShardPath
 import org.opensearch.test.IndexSettingsModule
 
+import java.io.IOException
 import java.nio.file.{Files, Path}
-import scala.concurrent.Future
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.concurrent.duration.*
+import scala.concurrent.{Future, Promise}
 import scala.util.Try
 
 class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
@@ -20,7 +23,7 @@ class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
     new AspenNode(client, IndexConfig(poolAllocatorId, poolAllocatorId, 4096), AspenNode.directoryOptions("node-1"))(
       using executionContext)
 
-  private def factory(n: Option[AspenNode]): AspenDirectoryFactory = AspenDirectoryFactory(() => n)
+  private def factory(n: Option[AspenNode]): AspenDirectoryFactory = AspenDirectoryFactory(_ => n)
 
   private def indexSettings(uuid: String): IndexSettings = IndexSettingsModule.newIndexSettings(
     new Index("aspen-index", uuid),
@@ -88,6 +91,30 @@ class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
       withShardPath("u2", 0): path =>
         val e = intercept[IllegalStateException](factory(None).newDirectory(indexSettings("u2"), path))
         e.getMessage should include("aspen.client.config")
+
+  atest("newDirectory fails within its open timeout when opening hangs, and closes a directory opened later"):
+    val late = Promise[Directory]()
+    val f = AspenDirectoryFactory(_ => Some(node), openTimeout = 500.millis, openDirectory = (_, _) => late.future)
+    blockingly:
+      withShardPath("u-hang", 0): path =>
+        val start = System.nanoTime()
+        val e = intercept[IOException](f.newDirectory(indexSettings("u-hang"), path))
+        val took = (System.nanoTime() - start).nanos
+        e.getMessage should include("opensearch/u-hang/0")
+        e.getMessage should include("did not finish within 500 milliseconds")
+        took should be >= 500.millis
+        took should be < 3.seconds
+        // The open completing after the timeout: its directory, and the lease it holds, are released
+        val closed = CountDownLatch(1)
+        late.success(new FilterDirectory(new ByteBuffersDirectory()):
+          override def close(): Unit =
+            closed.countDown()
+            super.close())
+        assert(closed.await(5, TimeUnit.SECONDS))
+
+  test("the cluster applier thread's bounds stay well within cluster.follower_lag.timeout (90 s)"):
+    AspenDirectoryFactory.ConnectWait shouldBe 2.seconds
+    AspenDirectoryFactory.OpenTimeout shouldBe 10.seconds
 
   test("newFSDirectory is not supported, naming the store type"):
     val e = intercept[UnsupportedOperationException]:

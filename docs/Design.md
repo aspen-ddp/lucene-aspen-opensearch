@@ -102,8 +102,9 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   wrappers (any other store fails, naming `index.aspen.enabled`). `readLastSyncedGlobalCheckpoint` reads the tail of
   the read-only view segment by segment, from the last segment in which a record starts back towards the start,
   stopping at the first that holds a global-checkpoint record; a missing log, another history or no such record fails
-  `TranslogCorruptedException` (source `aspen log translog of <index>`). `createNewHistory` fails
-  `LockObtainFailedException` at once while a crashed writer's lease holds `write.lock`. `newTranslogManager` creates
+  `TranslogCorruptedException` (source `aspen log translog of <index>`). `createNewHistory` takes `write.lock`
+  through the directory, so while a crashed writer's lease holds it, it waits up to the directory's `lockWait` for
+  the lease to expire, and fails `LockObtainFailedException` only if it has not by then. `newTranslogManager` creates
   an `AspenTranslogManager` with the provider's `LogOptions` and read window (16 MiB by default).
 - `AspenTranslogProvider` for read-only and closed shards. Closing an index opens a `NoOpEngine` on each shard, which
   reads the translog's stats in its constructor and later trims it; other `ReadOnlyEngine`s read the stats too. Both
@@ -253,11 +254,16 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
 
 - **Store type (implemented).** `AspenEnginePlugin` is also the `IndexStorePlugin`, with one directory factory,
   `AspenDirectoryFactory`, under `index.store.type: aspen`. An `IndexSettingProvider` adds `index.store.type: aspen` to
-  a new index with `index.aspen.enabled: true` and no store type; `onIndexModule` refuses the two settings disagreeing,
-  either way (`AspenStoreSettings`).
+  a new index with `index.aspen.enabled: true` and no store type (an empty one counts as none); `onIndexModule`
+  refuses the two settings disagreeing, either way (`AspenStoreSettings`). It sees the index's final settings, in which
+  OpenSearch puts the request's and templates' settings over the providers', so an Aspen index whose final store type
+  is empty or unset is one whose request or template overrode the provider's value (an explicit `""` or `null`), and
+  would get OpenSearch's default file system store: it is refused too.
 - **Node settings (implemented).** All node-scoped, not dynamic (`AspenNodeSettings`):
-  - `aspen.client.config`: path of an Aspen client config file, as Aspen's command-line client takes; relative paths
-    resolve against the node's config directory. Empty (the default): the node has no Aspen client.
+  - `aspen.client.config`: path of an Aspen client config file, as Aspen's command-line client takes, under the
+    node's config directory: relative paths resolve against it, and a path outside it (absolute, or escaping it with
+    `..`) fails node startup with an `IllegalArgumentException` naming the setting, as OpenSearch lets a plugin read
+    files only there (Runtime permissions below). Empty (the default): the node has no Aspen client.
   - `aspen.index.metadata_allocator`, `aspen.index.content_allocator`: the allocators new shard indexes are created
     on, as `pool:<uuid>` or `group:<uuid>`. Required when `aspen.client.config` is set: a missing or malformed value
     fails node startup, naming the setting (an unreachable Aspen system does not: see below).
@@ -273,23 +279,39 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
   pool and host lookups use: without it nothing but the bootstrap pool can be reached, which only the run against a
   real Aspen system showed). An Aspen system that is unreachable while the cluster starts therefore keeps only
   Aspen shards down, not the nodes (cluster managers included) nor other indices: a failed attempt is logged at warn
-  with its cause, and replaced by a new attempt on the next demand, no sooner than 5 s after the failure. A shard
-  waits up to 30 s for an attempt in progress, then fails with an `IOException` saying the node cannot reach the Aspen
-  system of `aspen.client.config` and the last cause; OpenSearch's allocation retries try it again. The connected
-  client is held in an `AspenNode` with the shard index configuration, the directory options and the plugin's pool of
-  daemon threads (a cached pool, as lucene-aspen's blocking calls must not starve the context their callbacks need),
-  which runs the attempts and is the directories' `ExecutionContext`. `AspenEnginePlugin.aspenNode()` is the one
-  accessor, for shards and for index deletion. Crash-only: `Plugin.close` releases the client and its network
-  if they connected, best-effort, and nothing depends on it. `newAspenNode` is the overridable factory method tests
-  replace to use an in-memory Aspen system's client.
+  with its cause, and replaced by a new attempt on the next demand, no sooner than 5 s after the failure. If anything
+  fails once the client exists (`startIoThread` included), the attempt releases the client and its QUIC network before
+  failing, so retries leak nothing. A shard waits up to 2 s for an attempt in progress (see Shard to Aspen index: it
+  waits on the cluster applier thread), then fails with an `IOException` saying the node cannot reach the Aspen system
+  of `aspen.client.config` and the last cause (or that there was no connection within the wait); the attempt goes on in
+  the background, and OpenSearch's allocation retries try the shard again. The connected client is held in an
+  `AspenNode` with the shard index configuration, the directory options and the plugin's pool of daemon threads (a
+  cached pool, as lucene-aspen's blocking calls must not starve the context their callbacks need), which runs the
+  attempts and is the directories' `ExecutionContext`; a failure none of its callbacks handled is logged through
+  log4j at warn, not printed to stderr. `AspenEnginePlugin.aspenNode()` is the accessor off the applier thread (index
+  deletion, on the `generic` pool), waiting up to 30 s for an attempt in progress; the directory factory uses the same
+  connection with the applier's 2 s. Crash-only: `Plugin.close` releases the client and its network if they
+  connected, best-effort, and nothing depends on it. `newAspenNode` is the overridable factory method tests replace to
+  use an in-memory Aspen system's client.
 - **Shard to Aspen index (implemented).** Each shard's Aspen index is named `opensearch/<index UUID>/<shard number>`
   in lucene-aspen's registry namespace; an index UUID is never reused, so names never collide across an index's
   lifetime or across clusters sharing an Aspen system. `newDirectory` opens the index, creates it on `NoSuchIndex`,
   opens again if the create loses a race (`IndexNameInUse`), and returns `AspenDirectory.open(index, options)`. It
   never wipes: whether a shard is new or restarting is OpenSearch's recovery's call (`StoreRecovery` cleans an existing
-  index on an `EMPTY_STORE` recovery). It runs on the cluster applier thread; each Aspen step is bounded by
-  `ioTimeout`. Failures are `IOException`s; on a node without `aspen.client.config` it fails the shard with an
-  `IllegalStateException` naming the setting. `newFSDirectory` is unsupported for this store type.
+  index on an `EMPTY_STORE` recovery). It runs on the cluster applier thread, and a node that takes longer than
+  `cluster.follower_lag.timeout` (90 s) to apply a cluster state is removed from the cluster, so it is bounded well
+  below that (`AspenDirectoryFactory`'s constants, which the plugin's `aspenApplierConnectWait` and `aspenOpenTimeout`
+  return and tests override): at most 2 s waiting for the node's connection to Aspen (`ConnectWait`), and at most 10 s
+  for opening or creating the index and opening its directory together (`OpenTimeout`; each Aspen step is also bounded
+  by `ioTimeout`, 60 s by default, far longer). Past the latter it fails the shard with an `IOException` naming the
+  timeout; the open goes on in the background, and a directory it opens after all is closed, releasing its lease.
+  `AspenDirectory.open`, which blocks until the directory's lease is in place, runs on daemon threads of its own
+  (`aspen-directory-open`), off the node's `ExecutionContext`, whose threads that lease's work may need.
+  Failures are `IOException`s; on a node without `aspen.client.config` it fails the shard with an
+  `IllegalStateException` naming the setting. OpenSearch retries a failed shard up to `index.allocation.max_retries`
+  (5) times, each retry following the previous failure at once, so an Aspen outage longer than those attempts leaves
+  the shards unassigned until an operator runs `POST _cluster/reroute?retry_failed=true` once Aspen is back.
+  `newFSDirectory` is unsupported for this store type.
 - **Directory options (implemented).** lucene-aspen's defaults, with `holder` the node id (`NodeEnvironment.nodeId()`),
   so leases name the node, and `lockWait = leaseExpiry + leaseRenewInterval` (35 s): after a crash, the node's old
   lease holds `write.lock` until it expires, and a restarted node recovering its shards within that time waits it out
@@ -304,7 +326,8 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
   free at once (`AspenDirectory.close` releases its fence and deletes the lease). After a crash the dead process's
   lease still holds it until `leaseExpiry` after its last renewal; the recovery's `obtainLock` waits that out (within
   `lockWait`, see Directory options) on the recovery's thread, so the shard comes back with no failed allocation and
-  no `_cluster/reroute?retry_failed`. No cluster-applier-thread path takes `write.lock` on an Aspen store: checked by
+  no `_cluster/reroute?retry_failed` (`AspenRestartSuite` checks that no copy of the index ever shows a failed
+  allocation in the cluster manager's routing table across the crash and restart). No cluster-applier-thread path takes `write.lock` on an Aspen store: checked by
   an assertion on the thread name in every `obtainLock` of the restart tests (through the store's directory and the
   translog provider's), which never fired; every `write.lock` was taken on a `generic` thread (recoveries). Only
   `newDirectory`, which opens the Aspen index without a lock, runs on the applier thread.
@@ -331,15 +354,24 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
   - Index tombstones carry no shard count, so the plugin keeps a `Metadata.Custom`, `AspenDeletions` (type
     `aspen_deletions`): the deleted Aspen indices awaiting deletion of their Aspen indexes, as index UUID to shard
     count. It is registered through `getNamedWriteables` (the custom and its `NamedDiff`) and `getNamedXContent`, its
-    context is `GATEWAY` only (persisted with the global metadata across full cluster restarts; not in snapshots, and
-    not returned by the cluster state API, which drops customs without the `API` context), and its minimal supported
+    context is `API_AND_GATEWAY` (persisted with the global metadata across full cluster restarts, and returned by
+    the cluster state API under `metadata.aspen_deletions`, so operators can see the deletions pending; not in
+    snapshots), and its minimal supported
     version is 3.0.0 (every node of a cluster on the fork is at least 3.0). The fields of its x-content are
     `{"pending": {"<uuid>": <shards>, ...}}`.
   - When an applied cluster state deletes `index.aspen.enabled` indices (`ClusterChangedEvent.indicesDeleted`, with
     the shard count from the previous state's `IndexMetadata`; indices deleted while the previous state was not yet
-    recovered have none and are skipped), the cleaner submits one `ClusterStateUpdateTask` adding them. If it fails
-    while the node is still cluster manager it is resubmitted; otherwise that is the known gap (Open work).
-  - For each pending entry not already being deleted on this node (an in-memory map, cleared when the node stops
+    recovered have none and are skipped), the cleaner submits one `ClusterStateUpdateTask` adding them (skipping any
+    whose UUID is an index of the state it runs on). If it fails with `NotClusterManagerException`, or any failure
+    once the node is no longer cluster manager, the cleaner gives up, logging at info that it leaves them to the next
+    cluster manager: that is the known gap (Open work), as the next one applied the deletion as a follower. Any other
+    failure is resubmitted after a backoff (1 s doubling to 30 s, logged at warn), never at once: on a step-down the
+    master service fails tasks at once while the applied state still shows the node as cluster manager, which would
+    otherwise make a tight loop.
+  - A pending entry whose UUID is an index of the cluster state again (a dangling index imported, which keeps its
+    UUID) is dropped from `AspenDeletions` (logged at warn), any deletion of it running on this node stops at its next
+    step, and its Aspen indexes are kept, as a live index's shards use them.
+  - For each other pending entry not already being deleted on this node (an in-memory map, cleared when the node stops
     being cluster manager), on the `generic` pool (never the applier thread, as `aspenNode()` may wait up to 30 s for
     Aspen), it deletes `opensearch/<uuid>/<n>` for every shard number with `AspenIndex.delete`. `NoSuchIndex` counts
     as done; a done shard is not tried again. The delete is unforced, retried every second while `IndexInUse` (a
@@ -347,8 +379,8 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
     have passed since this node first saw the entry (`AspenIndexCleaner.ForceMargin`), then forced: OpenSearch has
     deleted the index, so fencing a straggler that has not noticed is correct (logged at info). Any other failure,
     an unreachable Aspen system included, is retried with backoff from 1 s doubling to 30 s, indefinitely, logged at
-    warn. When every shard is done it submits a task removing the entry, and forgets the entry once that state is
-    applied. Both tasks are idempotent: adding a pending UUID or removing an absent one leaves the state unchanged.
+    warn. When every shard is done it logs `deleted the Aspen indexes of index [<uuid>]` at info and submits a task
+    removing the entry, and forgets the entry once that state is applied. Both tasks are idempotent: adding a pending UUID or removing an absent one leaves the state unchanged.
   - A newly elected cluster manager processes every entry already pending (after a failover or a full restart),
     starting its own force clock, as leases may still be live; shards already deleted fail `NoSuchIndex` at once. A
     deletion started under an earlier term of the node as cluster manager stops at its next step and submits nothing.
@@ -361,6 +393,10 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
   crashed node's lease keeps a deletion pending (five nodes, so a majority remains), and the new cluster manager
   completes it; deletes past a straggler's renewing lease with a forced delete, about `leaseExpiry + 5 s` (8.1 s)
   after the deletion; and deletes a non-Aspen index together with an Aspen one, adding only the Aspen one's entry.
+  `AspenIndexCleanerSuite`, over a `ClusterService` that only records the tasks submitted to it, checks that
+  `NotClusterManagerException`, or a failure once the node is not cluster manager, ends the add task, that another
+  failure resubmits it after about a second and not at once, and that an entry whose index is in the state again is
+  dropped without its Aspen indexes being touched.
 - **End-to-end tests (implemented).** `TestCluster` runs a few OpenSearch nodes
   (`MockNode`s) in the test JVM over one in-memory Aspen system, which `TestAspenPlugin`'s `newAspenNode` finds through
   a test-only node setting (`aspen.test.system`, an id in the `TestAspenSystems` registry); the node's
@@ -375,8 +411,9 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
   `TestAspenSystems.crash` stops its lease renewal and makes it fail writes (so closing the node cannot commit, as a
   dead process would not) and release nothing on close, leaving the fence held. Each restart gets every document back
   (after the crash, unflushed ones from the translog), on the same node, without a reroute.
-- **Runtime permissions (implemented).** OpenSearch 3.x runs on JDK 24+, which has no security manager; in its place
-  the distribution starts with OpenSearch's Java agent (`-javaagent:agent/opensearch-agent.jar` in `jvm.options`,
+- **Runtime permissions (implemented).** OpenSearch 3.x runs on JDK 21 or later and no longer uses Java's security
+  manager (deprecated for removal, and gone from JDK 24); in its place the distribution starts with OpenSearch's Java
+  agent (`-javaagent:agent/opensearch-agent.jar` in `jvm.options`,
   `libs/agent-sm` in the fork), which enforces each plugin's `plugin-security.policy` on socket connects
   (`SocketChannel` and `Socket`, not UDP `DatagramChannel`s), file operations (`Files`, `FileChannel`,
   `FileSystemProvider`) and `System.exit`/`Runtime.halt`; the agent checks no other kind of permission. Running the
@@ -385,8 +422,9 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
     host (`Denied access to: 127.0.0.1:<http-port>`). Any host, as Aspen's hosts are whatever the client config and
     the bootstrap config name. Aspen's data traffic is QUIC over UDP, which the agent does not check.
   - Reading the client config file needs no grant while it is under the node's config directory, which OpenSearch lets
-    every plugin read (`path.conf`, `read,readlink`). A config file elsewhere (an absolute `aspen.client.config`) is
-    denied: keep it under the config directory.
+    every plugin read (`path.conf`, `read,readlink`). Whether the agent would deny reading one elsewhere was not
+    tested: the plugin refuses an `aspen.client.config` outside the config directory at node startup instead (Node
+    settings above).
   - Writing the client config file is **not granted**. Aspen's client rewrites the file when the bootstrap config's
     host list differs from the cached one; under OpenSearch that write is denied (`Denied WRITE access to file:
     .../config/atomic-...`, checked by listing a dead host in the file), and Aspen prints only a warning (`could not
@@ -406,7 +444,10 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
   client config, copied into the node's config directory) and both allocators set to the pool. It then creates an
   `index.aspen.enabled` index (two shards), checks the `aspen` store type, indexes and searches a document, checks
   that no local `index` or `translog` directory exists under the shard paths, checks that quiche is loaded (and reports
-  epoll and zstd-jni), deletes the index and waits for its `aspen_deletions` entry to go, and fails on any `Denied` or
+  epoll and zstd-jni), deletes the index, waits for its `aspen_deletions` entry to appear in the cluster state API
+  (or for the cleaner's `deleted the Aspen indexes of index [<uuid>]` log line, should the deletion finish between
+  two polls) and then to go, and requires that log line; it fails if the index's UUID could not be read, as every
+  check matching on it would then pass vacuously. It fails on any `Denied` or
   `SecurityException` in the node's logs. It refuses to start if any of its ports is in use (an Aspen host or node
   there is someone else's), keeps everything in a temporary directory, and stops both processes on exit. Run it after
   `sbt pluginZip` and after any change to the client path, the policy or dependencies.
@@ -417,17 +458,21 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
     settings, with the same values, and every node uses the same lease options and Aspen settings: the deletion's force
     deadline is the cluster manager's own `leaseExpiry` plus a margin, which is safe only if no node's leases are
     longer.
-  - The client config file lives under the node's config directory and holds at least one live Aspen host (Runtime
-    permissions above).
+  - The client config file lives under the node's config directory (anything else fails node startup) and holds at
+    least one live Aspen host (Runtime permissions above).
+  - After an Aspen outage longer than a shard's `index.allocation.max_retries` allocation attempts, its shards stay
+    unassigned until `POST _cluster/reroute?retry_failed=true` (Shard to Aspen index above).
 - **Known limitations.**
   - `RemoveCorruptedShardDataCommand` (`opensearch-shard remove-corrupted-data`) rewrites the shard's state file
     with the default `IndexDataLocation.LOCAL`, as it does for searchable snapshot indices (existing OpenSearch
     behaviour). Run on an Aspen shard, it makes the gateway look for a local Lucene index, find none and reject the
     copy. It has nothing to repair on an Aspen shard anyway.
-  - Opening a shard's directory runs on the cluster applier thread (`newDirectory`): it may wait up to 30 s for a
-    connection attempt in progress (`aspenConnectWait`), then up to 8 × `ioTimeout` (60 s by default) for the open or
-    create, so an Aspen system that is slow or unreachable can hold up cluster state application on that node for that
-    long. Within 5 s of a failed connection attempt, it fails at once instead.
+  - Opening a shard's directory runs on the cluster applier thread (`newDirectory`): each shard may wait up to 2 s for
+    a connection attempt in progress, then up to 10 s for the open or create, so an Aspen system that is slow or
+    unreachable holds up cluster state application on that node by up to 12 s per shard the cluster state starts there
+    (Open work). Within 5 s of a failed connection attempt, it fails at once instead.
+  - Aspen's client logs to stdout, not through log4j, and OpenSearch captures a plugin's stdout as `[stdout]` lines at
+    INFO in the node's log: noisy, and coloured with ANSI escape codes.
   - Nothing keeps Aspen shards off nodes without `aspen.client.config`: one placed there fails, and allocation retries
     elsewhere until `index.allocation.max_retries` runs out (an allocation decider could refuse such nodes; not
     planned yet, as the operational requirement above covers it).
@@ -483,6 +528,12 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 See `Todo.txt`, in priority order: copy-free replicas and promotion (which also lifts the relocation refusal),
 failover in seconds (with a lost primary allocated on any node), caches and prewarming, and upstream OpenSearch
 changes. Each item lists what it needs from lucene-aspen.
+
+A node creating many Aspen shards in one cluster state can still lag: `newDirectory`'s bounds are per shard (2 s for
+the connection, 10 s to open), and the shards of one cluster state are created one after another on the applier
+thread, so against a slow or unreachable Aspen system enough of them add up past `cluster.follower_lag.timeout` (90 s),
+and the node is removed from the cluster. The fallback, if that shows up in practice: a directory that binds to its
+Aspen index on first use, off the applier thread (the recovery's), so `newDirectory` does no Aspen I/O at all.
 
 Known gaps in deleting Aspen indexes (see "Deleting Aspen indexes" under the store plugin), both left open; the remedy
 for both is an orphan sweep run by the cluster manager, deleting any `opensearch/<uuid>/*` Aspen index whose UUID is

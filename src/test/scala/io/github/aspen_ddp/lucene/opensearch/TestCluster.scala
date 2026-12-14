@@ -73,7 +73,7 @@ final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, set
   def state: ClusterState = client(running.head).admin().cluster().prepareState().get().getState
 
   /** The cluster state the elected cluster manager has applied, read from its `ClusterService`: unlike `state` (the
-    * cluster state API), it has the metadata customs that are not returned by the API, such as `AspenDeletions`
+    * cluster state API), it has every metadata custom, whatever its context, and is read without a request
     */
   def appliedState: ClusterState = clusterService(clusterManager).state
 
@@ -155,7 +155,8 @@ final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, set
       n
     TestCluster.inParallel(open.map(n => () => TestCluster.closeNode(n)))
 
-  private def clusterService(i: Int): ClusterService = node(i).injector().getInstance(classOf[ClusterService])
+  /** Node `i`'s `ClusterService`; it must be running */
+  def clusterService(i: Int): ClusterService = node(i).injector().getInstance(classOf[ClusterService])
 
   /** Node `i`'s settings. `bootstrap`: it bootstraps the cluster, its first voting configuration being all nodes. As
     * `InternalTestCluster` does, only one node has `cluster.initial_cluster_manager_nodes`, so the first election has a

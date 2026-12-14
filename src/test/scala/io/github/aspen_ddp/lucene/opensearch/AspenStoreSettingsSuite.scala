@@ -23,6 +23,9 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
     assert(r.get("index.store.type") == "aspen")
     assert(r.size == 1)
 
+  test("the provider adds store type aspen when enabled and the type is empty"):
+    assert(provided(settings(true, Some(""))).get("index.store.type") == "aspen")
+
   test("the provider adds nothing when disabled or when a type is given"):
     assert(provided(settings(false, None)).isEmpty)
     assert(provided(settings(true, Some("niofs"))).isEmpty)
@@ -30,9 +33,14 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
 
   test("check accepts the consistent combinations"):
     AspenStoreSettings.check(settings(true, Some("aspen")))
-    AspenStoreSettings.check(settings(true, None))
     AspenStoreSettings.check(settings(false, None))
+    AspenStoreSettings.check(settings(false, Some("")))
     AspenStoreSettings.check(settings(false, Some("fs")))
+
+  test("check refuses enabled with an empty or no store type in final settings, where the provider was overridden"):
+    for t <- Seq(None, Some("")) do
+      val e = intercept[IllegalArgumentException](AspenStoreSettings.check(settings(true, t)))
+      assert(e.getMessage == AspenStoreSettings.EnabledWithoutStoreMessage, t)
 
   test("check refuses enabled with another store type"):
     val e = intercept[IllegalArgumentException](AspenStoreSettings.check(settings(true, Some("fs"))))
@@ -57,3 +65,4 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
     plugin.onIndexModule(indexModule(settings(true, Some("aspen"))))
     intercept[IllegalArgumentException](plugin.onIndexModule(indexModule(settings(true, Some("niofs")))))
     intercept[IllegalArgumentException](plugin.onIndexModule(indexModule(settings(false, Some("aspen")))))
+    intercept[IllegalArgumentException](plugin.onIndexModule(indexModule(settings(true, Some("")))))

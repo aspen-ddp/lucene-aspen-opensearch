@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Runs the plugin against a real Aspen system: bootstraps a one-host Aspen system from an Aspen checkout, creates a
 # pool for shard indexes, installs the plugin zip into a copy of a local OpenSearch distribution, starts a node
-# connected to Aspen, creates an index.aspen.enabled index, indexes and searches a document, deletes the index, and
-# checks that the plugin's security policy denied nothing and that Netty's native libraries loaded.
+# connected to Aspen, creates an index.aspen.enabled index, indexes and searches a document, deletes the index and
+# checks that the cluster manager deleted its Aspen indexes (aspen_deletions and the cleaner's log line), and checks
+# that the plugin's security policy denied nothing and that Netty's native libraries loaded.
 # Everything lives in a scratch directory under $TMPDIR (or /tmp), removed on exit; both processes are stopped on exit.
 # Usage: scripts/check-plugin-aspen.sh <opensearch-checkout> <aspen-checkout>
 #   Run "sbt pluginZip" here first, and "sbt compile" in the Aspen checkout (its ./aspen launcher runs the classes)
@@ -115,6 +116,8 @@ curl -s --max-time 100 "$h/_cluster/health/aspen-check?wait_for_status=green&tim
   || fail "the index did not go green"
 curl -s "$h/aspen-check/_settings?filter_path=**.store.type" | grep -q '"type":"aspen"' || fail "store type is not aspen"
 uuid="$(curl -s "$h/aspen-check/_settings?filter_path=**.index.uuid" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')"
+# Every later check matches on it: an empty one would pass them vacuously
+[ -n "$uuid" ] || fail "no index UUID in the index's settings"
 curl -s --max-time 60 -XPUT "$h/aspen-check/_doc/1?refresh=true" "${json[@]}" -d '{"msg":"hello aspen"}' \
   | grep -q '"result":"created"' || fail "indexing"
 curl -s --max-time 60 "$h/aspen-check/_search?q=msg:aspen" | grep -q '"total":{"value":1,' || fail "search"
@@ -131,16 +134,34 @@ for lib in netty_transport_native_epoll zstd-jni; do
   if echo "$maps" | grep -q "$lib"; then echo "native library loaded: $lib"; else echo "native library NOT loaded: $lib"; fi
 done
 
+log="$home/logs/check-plugin-aspen.log"
 curl -s --max-time 60 -XDELETE "$h/aspen-check" | grep -q '"acknowledged":true' || fail "index deletion"
-# The cluster manager deletes the shards' Aspen indexes, then removes the index from aspen_deletions
+# The cluster manager records the index in aspen_deletions (shown by the cluster state API), deletes the shards' Aspen
+# indexes, logs so, then removes the entry. A deletion can finish between two polls, so seeing the cleaner's log line
+# first also counts as the entry having been there
+# Whether aspen_deletions lists the index (no pipe into grep -q: under pipefail, curl's SIGPIPE would fail a match)
+pending() { [[ "$(curl -s "$h/_cluster/state/metadata?filter_path=metadata.aspen_deletions")" == *"\"$uuid\""* ]]; }
+deleted_line="deleted the Aspen indexes of index \[$uuid\]"
+seen=0
+for _ in $(seq 1 150); do
+  if pending; then seen=1; break; fi
+  if grep -q "$deleted_line" "$log"; then seen=2; break; fi
+  sleep 0.2
+done
+case "$seen" in
+  1) echo "aspen_deletions lists index $uuid" ;;
+  2) echo "aspen_deletions entry of index $uuid not observed: its deletion finished between two polls" ;;
+  *) fail "the deleted index never appeared in aspen_deletions" ;;
+esac
 gone=0
 for _ in $(seq 1 60); do
-  if ! curl -s "$h/_cluster/state/metadata?filter_path=metadata.aspen_deletions" | grep -q "$uuid"; then gone=1; break; fi
+  if ! pending; then gone=1; break; fi
   sleep 1
 done
-[ "$gone" -eq 1 ] || fail "the Aspen indexes of the deleted index were not deleted"
+[ "$gone" -eq 1 ] || fail "the deleted index's aspen_deletions entry did not go"
+grep -q "$deleted_line" "$log" || fail "no \"deleted the Aspen indexes of index [$uuid]\" in the node log"
+echo "The cluster manager deleted the Aspen indexes of index $uuid"
 
-log="$home/logs/check-plugin-aspen.log"
 if grep -q "Denied\|SecurityException" "$log" "$scratch/os.out"; then
   grep -h "Denied\|SecurityException" "$log" "$scratch/os.out" | head -20
   fail "the security policy denied something the plugin did"

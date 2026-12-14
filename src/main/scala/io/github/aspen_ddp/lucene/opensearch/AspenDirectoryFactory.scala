@@ -8,29 +8,47 @@ import org.opensearch.plugins.IndexStorePlugin
 
 import java.io.IOException
 import java.nio.file.Path
-import scala.concurrent.{Await, ExecutionContext, Future}
+import java.util.concurrent.Executors
+import scala.concurrent.duration.*
+import scala.concurrent.{Await, ExecutionContext, Future, TimeoutException, blocking}
+import scala.util.Try
 
 /** The `aspen` store type's directory factory: each shard's directory is an `AspenDirectory` on the Aspen index named
   * `opensearch/<index UUID>/<shard number>`, opened, or created if there is none, over the node's `AspenClient`.
   * Whether the shard is new or restarting is OpenSearch's recovery's call, not this one's. See "Shard to Aspen index" in
   * docs/superpowers/specs/2026-12-13-store-plugin-design.md
   *
-  * @param node the node's Aspen client and options (`AspenEnginePlugin.aspenNode`): `None` on a node without
-  *             `aspen.client.config`, and an `IOException` while the node cannot reach Aspen, which fails the shard
+  * `newDirectory` runs on the cluster applier thread, so it is bounded well below `cluster.follower_lag.timeout`
+  * (90 s), past which a node still applying a cluster state is removed from the cluster: it waits at most
+  * `connectWait` for the node's connection to Aspen (an attempt in progress keeps going in the background), and at most
+  * `openTimeout` for opening or creating the shard's index and opening its directory. Either failing fails the shard
+  * with an `IOException`, and OpenSearch's allocation retries try it again
+  *
+  * @param node          the node's Aspen client and options (`AspenEnginePlugin.aspenNode`), waiting at most the given
+  *                      time for the connection: `None` on a node without `aspen.client.config`, and an `IOException`
+  *                      while the node cannot reach Aspen, which fails the shard
+  * @param connectWait   how long a shard waits for the node's connection to Aspen
+  * @param openTimeout   how long opening or creating a shard's index and opening its directory may take in all
+  * @param openDirectory opens or creates a shard's Aspen index by name, then its directory (tests replace it)
   */
-final class AspenDirectoryFactory(node: () => Option[AspenNode]) extends IndexStorePlugin.DirectoryFactory:
+final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
+                                  connectWait: FiniteDuration = AspenDirectoryFactory.ConnectWait,
+                                  openTimeout: FiniteDuration = AspenDirectoryFactory.OpenTimeout,
+                                  openDirectory: (AspenNode, String) => Future[Directory] =
+                                    AspenDirectoryFactory.openOrCreate)
+    extends IndexStorePlugin.DirectoryFactory:
 
   override def newDirectory(indexSettings: IndexSettings, shardPath: ShardPath): Directory =
-    val n = node().getOrElse(throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage))
+    val n = node(connectWait).getOrElse(throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage))
     val name = AspenDirectoryFactory.indexName(indexSettings.getUUID, shardPath.getShardId.id)
-    given ExecutionContext = n.executionContext
-    // Each Aspen step is bounded by options.ioTimeout, so this only guards against a future that never completes
-    val opened = AspenIndex.open(n.client, name, n.options).recoverWith:
-      case _: NoSuchIndex =>
-        AspenIndex.create(n.client, name, n.config, n.options).recoverWith:
-          case _: IndexNameInUse => AspenIndex.open(n.client, name, n.options)
-    try AspenDirectory.open(Await.result(opened, n.options.ioTimeout * AspenDirectoryFactory.OpenTimeouts), n.options)
+    val opened = openDirectory(n, name)
+    try Await.result(opened, openTimeout)
     catch
+      case _: TimeoutException =>
+        // The open goes on in the background: a directory it opens after all is closed, releasing its lease
+        opened.foreach(d => Try(d.close()))(using n.executionContext)
+        throw new IOException(s"Opening the Aspen directory of $name did not finish within $openTimeout (the bound " +
+          "on opening a shard's directory on the cluster applier thread); OpenSearch's allocation retries try again")
       case e: IOException => throw e
       case e: Exception => throw new IOException(s"Opening the Aspen directory of $name", e)
 
@@ -43,10 +61,33 @@ final class AspenDirectoryFactory(node: () => Option[AspenNode]) extends IndexSt
   override def isDataRemote(indexSettings: IndexSettings): Boolean = true
 
 object AspenDirectoryFactory:
-  /** How many `ioTimeout`s opening or creating a shard's index may take in all (an open, a create of a few steps, and
-    * a second open after a lost race)
+  /** How long a shard waits on the cluster applier thread for the node's connection to Aspen */
+  val ConnectWait: FiniteDuration = 2.seconds
+
+  /** How long opening or creating a shard's index and opening its directory may take on the cluster applier thread */
+  val OpenTimeout: FiniteDuration = 10.seconds
+
+  /** Runs `AspenDirectory.open`, which blocks until the directory's lease is in place, off both the cluster applier
+    * thread and the node's `ExecutionContext` (whose threads the lease's own work may need): daemon threads, made as
+    * needed and dropped when idle
     */
-  private val OpenTimeouts = 8
+  private val openers: ExecutionContext = ExecutionContext.fromExecutorService(
+    Executors.newCachedThreadPool: r =>
+      val t = new Thread(r, "aspen-directory-open")
+      t.setDaemon(true)
+      t)
+
+  /** Opens `name`, creating it on `NoSuchIndex` and opening it again if the create loses a race (`IndexNameInUse`),
+    * then opens its directory
+    */
+  def openOrCreate(n: AspenNode, name: String): Future[Directory] =
+    given ExecutionContext = n.executionContext
+    AspenIndex.open(n.client, name, n.options)
+      .recoverWith:
+        case _: NoSuchIndex =>
+          AspenIndex.create(n.client, name, n.config, n.options).recoverWith:
+            case _: IndexNameInUse => AspenIndex.open(n.client, name, n.options)
+      .flatMap(index => Future(blocking(AspenDirectory.open(index, n.options)))(using openers))
 
   val NoNodeMessage: String = "index.aspen.enabled shards need the node setting aspen.client.config: this node has no " +
     "Aspen client, so it cannot host them"

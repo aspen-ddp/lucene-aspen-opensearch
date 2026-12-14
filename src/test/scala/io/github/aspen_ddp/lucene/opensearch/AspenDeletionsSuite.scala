@@ -49,8 +49,8 @@ class AspenDeletionsSuite extends AnyFunSuite:
     assert(diff.getWriteableName == AspenDeletions.TYPE)
     assert(diff.apply(two) == after)
 
-  test("it is persisted with the gateway metadata only, and read from cluster state empty when absent"):
-    assert(two.context() == EnumSet.of(Metadata.XContentContext.GATEWAY))
+  test("it is persisted with the gateway metadata and returned by the cluster state API, and empty when absent"):
+    assert(two.context() == EnumSet.of(Metadata.XContentContext.GATEWAY, Metadata.XContentContext.API))
     val empty = ClusterState.builder(ClusterName.DEFAULT).build()
     assert(AspenDeletions.get(empty).pending.isEmpty)
     val withIt = ClusterState.builder(empty).metadata(Metadata.builder().putCustom(AspenDeletions.TYPE, two)).build()

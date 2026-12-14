@@ -21,11 +21,13 @@ import scala.util.{Failure, Success, Try}
   *
   *   - when a cluster state deletes Aspen indices, it submits a task adding each one's UUID and shard count (from the
   *     previous state's `IndexMetadata`) to `AspenDeletions`;
-  *   - for each pending entry not already being deleted on this node, on the `generic` pool, it deletes
+  *   - a pending entry whose index UUID is an index of the cluster state again (a dangling index imported) is dropped
+  *     from `AspenDeletions`, and its Aspen indexes kept;
+  *   - for each other pending entry not already being deleted on this node, on the `generic` pool, it deletes
   *     `opensearch/<uuid>/<n>` for every shard number (`NoSuchIndex` counts as done): unforced, retried every second
   *     while `IndexInUse`, until `leaseExpiry + ForceMargin` after this node first saw the entry, then forced; any other
-  *     failure is retried with backoff (1 s doubling to 30 s), logged at warn. When every shard is done it submits a
-  *     task removing the entry.
+  *     failure is retried with backoff (1 s doubling to 30 s), logged at warn. When every shard is done it logs so at
+  *     info and submits a task removing the entry.
   *
   * A newly elected cluster manager processes every entry already pending, with its own clock for the force deadline
   * (leases may still be live). On a node without `aspen.client.config` it warns once per entry and tries again on the
@@ -53,6 +55,9 @@ final class AspenIndexCleaner(clusterService: ClusterService, threadPool: Thread
   /** The entries this node has warned it cannot delete, having no Aspen client */
   private val warnedNoClient = ConcurrentHashMap.newKeySet[String]()
 
+  /** The entries whose index is in the cluster state again, with a task removing them submitted and not yet done */
+  private val dropping = ConcurrentHashMap.newKeySet[String]()
+
   override def clusterChanged(event: ClusterChangedEvent): Unit =
     if !event.localNodeClusterManager then
       if managing then
@@ -61,6 +66,7 @@ final class AspenIndexCleaner(clusterService: ClusterService, threadPool: Thread
         inFlight.clear()
         firstSeen.clear()
         warnedNoClient.clear()
+        dropping.clear()
     else
       managing = true
       val deleted = event.indicesDeleted.asScala.flatMap(i => Option(event.previousState.metadata.index(i)))
@@ -72,29 +78,62 @@ final class AspenIndexCleaner(clusterService: ClusterService, threadPool: Thread
       val pending = AspenDeletions.get(event.state).pending
       firstSeen.keySet.retainAll(pending.keySet.asJava)
       warnedNoClient.retainAll(pending.keySet.asJava)
-      pending.foreach: (uuid, shards) =>
-        firstSeen.putIfAbsent(uuid, System.nanoTime())
-        val deletion = Deletion(uuid, shards, term)
-        if inFlight.putIfAbsent(uuid, deletion) == null then
-          onGeneric(deletion.attempt())
+      if pending.nonEmpty then
+        val live = liveIndexUUIDs(event.state)
+        pending.foreach: (uuid, shards) =>
+          if live.contains(uuid) then
+            // A deletion already running stops at its next step
+            inFlight.remove(uuid)
+            firstSeen.remove(uuid)
+            drop(uuid)
+          else
+            firstSeen.putIfAbsent(uuid, System.nanoTime())
+            val deletion = Deletion(uuid, shards, term)
+            if inFlight.putIfAbsent(uuid, deletion) == null then
+              onGeneric(deletion.attempt())
 
-  /** Submits the task adding `entries` (index UUID to shard count) to `AspenDeletions`. Retried while this node is
-    * still the cluster manager; otherwise the next one does not know of them (the known gap in docs/Design.md)
+  /** Submits the task adding `entries` (index UUID to shard count) to `AspenDeletions`, skipping any whose index is in
+    * the cluster state (again). A failure is retried after `backoff` (doubled for the next time, up to `MaxBackoff`)
+    * while this node is still the cluster manager; `NotClusterManagerException`, or any failure once it is not, ends
+    * it: the next cluster manager does not know of them (the known gap in docs/Design.md)
     */
-  private def record(entries: Map[String, Int]): Unit =
+  private def record(entries: Map[String, Int], backoff: FiniteDuration = InitialBackoff): Unit =
     val uuids = entries.keys.toSeq.sorted.mkString("[", ", ", "]")
+    def lost(e: Exception): Unit =
+      log.info(s"This node is no longer the cluster manager, so it leaves the Aspen indexes of deleted indices " +
+        s"$uuids to the next one, which deletes them only if it saw the deletion (see \"A cluster manager crash between the " +
+        s"deletion and its entry\" in docs/Design.md): $e")
     clusterService.submitStateUpdateTask(s"aspen-deletions: add $uuids", new ClusterStateUpdateTask:
       override def execute(state: ClusterState): ClusterState =
-        AspenDeletions.put(state, AspenDeletions.get(state).adding(entries))
+        val live = liveIndexUUIDs(state)
+        AspenDeletions.put(state, AspenDeletions.get(state).adding(entries.filter((uuid, _) => !live.contains(uuid))))
 
       override def onFailure(source: String, e: Exception): Unit =
-        if stillManager then
-          log.warn(s"Recording the Aspen indexes of deleted indices $uuids for deletion failed; retrying", e)
-          record(entries)
-        else
-          log.warn(s"This node stopped being the cluster manager before it recorded the Aspen indexes of deleted " +
-            s"indices $uuids for deletion: unless the new cluster manager saw the deletion, they stay in Aspen", e)
+        e match
+          case _: NotClusterManagerException => lost(e)
+          case _ if !stillManager => lost(e)
+          case _ =>
+            log.warn(s"Recording the Aspen indexes of deleted indices $uuids for deletion failed; retrying in $backoff",
+              e)
+            later(backoff):
+              if stillManager then record(entries, (backoff * 2).min(MaxBackoff)) else lost(e)
     )
+
+  /** Submits the task removing the entry of `uuid`, an index in the cluster state again, unless one is in flight */
+  private def drop(uuid: String): Unit =
+    if dropping.add(uuid) then
+      log.warn(s"Index $uuid, pending deletion of its Aspen indexes, is in the cluster state again (a dangling index " +
+        "imported): its Aspen indexes are kept and its entry is removed from aspen_deletions")
+      clusterService.submitStateUpdateTask(s"aspen-deletions: drop [$uuid]", new ClusterStateUpdateTask:
+        override def execute(state: ClusterState): ClusterState =
+          AspenDeletions.put(state, AspenDeletions.get(state).removing(uuid))
+
+        // Tried again on the next cluster state change, while the entry is still there
+        override def onFailure(source: String, e: Exception): Unit = dropping.remove(uuid)
+
+        override def clusterStateProcessed(source: String, oldState: ClusterState, newState: ClusterState): Unit =
+          dropping.remove(uuid)
+      )
 
   private def stillManager: Boolean = Try(clusterService.state.nodes.isLocalNodeElectedClusterManager).getOrElse(false)
 
@@ -175,6 +214,7 @@ final class AspenIndexCleaner(clusterService: ClusterService, threadPool: Thread
     /** Submits the task removing the entry, every shard's Aspen index being gone */
     private def remove(): Unit =
       if current then
+        log.info(s"deleted the Aspen indexes of index [$uuid]")
         clusterService.submitStateUpdateTask(s"aspen-deletions: remove [$uuid]", new ClusterStateUpdateTask:
           override def execute(state: ClusterState): ClusterState =
             AspenDeletions.put(state, AspenDeletions.get(state).removing(uuid))
@@ -191,6 +231,10 @@ final class AspenIndexCleaner(clusterService: ClusterService, threadPool: Thread
 
 object AspenIndexCleaner:
   private val log = LogManager.getLogger(classOf[AspenIndexCleaner])
+
+  /** The UUIDs of the indices in `state` */
+  private def liveIndexUUIDs(state: ClusterState): Set[String] =
+    state.metadata.indices.values.asScala.map(_.getIndexUUID).toSet
 
   /** How long past `leaseExpiry`, from when the cluster manager first saw an entry, deletion stays unforced */
   val ForceMargin: FiniteDuration = 5.seconds

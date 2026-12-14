@@ -7,6 +7,7 @@ import io.github.aspen_ddp.lucene.IndexConfig
 import org.opensearch.common.settings.{Setting, Settings}
 import org.opensearch.core.common.unit.{ByteSizeUnit, ByteSizeValue}
 
+import java.nio.file.Path
 import java.util.UUID
 import scala.util.Try
 
@@ -15,8 +16,9 @@ import scala.util.Try
   * docs/superpowers/specs/2026-12-13-store-plugin-design.md
   */
 object AspenNodeSettings:
-  /** Path of an Aspen client config file, as Aspen's command-line client takes; relative paths resolve against the
-    * node's config directory. Empty: the node has no Aspen client and fails any Aspen shard placed on it
+  /** Path of an Aspen client config file, as Aspen's command-line client takes, under the node's config directory
+    * (the only place OpenSearch lets a plugin read): relative paths resolve against it, and a path outside it fails node
+    * startup (`clientConfigPath`). Empty: the node has no Aspen client and fails any Aspen shard placed on it
     */
   val ClientConfig: Setting[String] = Setting.simpleString("aspen.client.config", Setting.Property.NodeScope)
 
@@ -46,6 +48,19 @@ object AspenNodeSettings:
       case s"pool:$id" => PoolObjectAllocatorId(PoolId(uuid(id)))
       case s"group:$id" => GroupObjectAllocatorId(AllocationGroupId(uuid(id)))
       case _ => invalid
+
+  /** The absolute path of `aspen.client.config` in `settings`, resolved against `configDir`. Fails
+    * `IllegalArgumentException` naming the setting if it is not under `configDir`, which is the only place OpenSearch
+    * lets a plugin read files
+    */
+  def clientConfigPath(settings: Settings, configDir: Path): Path =
+    val dir = configDir.toAbsolutePath.normalize
+    val value = ClientConfig.get(settings)
+    val path = dir.resolve(value).normalize
+    if !path.startsWith(dir) || path == dir then
+      throw new IllegalArgumentException(s"${ClientConfig.getKey} must name a file under the node's config directory " +
+        s"($dir), the only place OpenSearch lets plugins read files, not \"$value\"")
+    path
 
   /** The configuration of the shard indexes this node creates */
   def indexConfig(settings: Settings): IndexConfig =

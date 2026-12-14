@@ -15,11 +15,13 @@ class AspenEnginePluginSuite extends AnyFunSuite:
   private val plugin = AspenEnginePlugin()
 
   private def settings(aspen: Boolean, replicas: Int, extra: Settings = Settings.EMPTY): Settings =
-    Settings.builder()
+    val b = Settings.builder()
       .put("index.aspen.enabled", aspen)
       .put("index.number_of_replicas", replicas)
-      .put(extra)
-      .build()
+    // As the plugin's setting provider adds it to a new Aspen index
+    if aspen then
+      b.put("index.store.type", AspenStoreSettings.StoreType)
+    b.put(extra).build()
 
   private def indexSettings(s: Settings): IndexSettings =
     IndexSettingsModule.newIndexSettings(new Index("i", "uuid"), s, AspenEnginePlugin.Enabled)

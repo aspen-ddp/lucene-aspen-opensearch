@@ -15,7 +15,7 @@ import scala.util.{Failure, Success}
   *
   * @param connect    builds the node (blocking); runs on `ec`
   * @param retryFloor the least time between a failed attempt and the next
-  * @param wait       how long `node` waits for an attempt in progress
+  * @param wait       how long `node()` waits for an attempt in progress, by default
   */
 final class AspenNodeConnection(connect: () => AspenNode, retryFloor: FiniteDuration = 5.seconds,
                                 wait: FiniteDuration = 30.seconds)(using ec: ExecutionContext):
@@ -34,22 +34,27 @@ final class AspenNodeConnection(connect: () => AspenNode, retryFloor: FiniteDura
     * least `retryFloor` ago. Fails `IOException` naming `aspen.client.config` and the last failure's cause if there is
     * no node yet
     */
-  def node(): AspenNode =
+  def node(): AspenNode = node(wait)
+
+  /** As `node()`, waiting up to `within` for an attempt in progress, which goes on in the background if it is not done
+    * by then (the cluster applier thread waits less than the default: see `AspenDirectoryFactory`)
+    */
+  def node(within: FiniteDuration): AspenNode =
     val f = attempt()
-    try Await.ready(f, wait)
+    try Await.ready(f, within)
     catch case _: TimeoutException => ()
     f.value match
       case Some(Success(n)) => n
-      case Some(Failure(e)) => throw unreachable(Some(e))
-      case None => throw unreachable(lastFailure)
+      case Some(Failure(e)) => throw unreachable(Some(e), within)
+      case None => throw unreachable(lastFailure, within)
 
   /** Releases the node if it connected, now or later, best-effort; no new attempt starts afterwards */
   def close(): Unit =
     closed = true
     Option(current.get).foreach(_.result.foreach(_.close()))
 
-  private def unreachable(cause: Option[Throwable]): IOException =
-    val why = cause.fold(s"no connection within $wait")(e => s"last failure: $e")
+  private def unreachable(cause: Option[Throwable], within: FiniteDuration): IOException =
+    val why = cause.fold(s"no connection within $within")(e => s"last failure: $e")
     new IOException(s"this node cannot reach the Aspen system of aspen.client.config ($why)", cause.orNull)
 
   private def attempt(): Future[AspenNode] =

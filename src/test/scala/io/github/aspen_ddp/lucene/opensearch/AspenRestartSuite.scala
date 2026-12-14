@@ -5,6 +5,7 @@ import org.opensearch.action.index.IndexRequest
 import org.opensearch.action.support.WriteRequest
 import org.opensearch.common.settings.Settings
 
+import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -81,6 +82,13 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
       val (_, node) = victim(cluster, "crash")
       val owned = shardsOn(cluster, "crash", node)
       val waitsBefore = TestAspenSystems.writeLockWaits(cluster.systemId, cluster.nodeName(node)).size
+      // Every shard copy of the index the cluster manager sees with a failed allocation behind it: a failed shard is
+      // unassigned, and initializing again, with UnassignedInfo counting the failure until it starts
+      val failedAllocations = ConcurrentLinkedQueue[String]()
+      cluster.clusterService(cluster.clusterManager).addListener: event =>
+        event.state.routingTable.allShards("crash").asScala.foreach: shard =>
+          Option(shard.unassignedInfo).filter(_.getNumFailedAllocations > 0)
+            .foreach(info => failedAllocations.add(s"$shard: $info"))
       val crashed = System.nanoTime()
       cluster.crashNode(node)
       val started = System.nanoTime()
@@ -100,6 +108,8 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
       // and the restarted node's recovery waited on it in obtainLock, rather than failing and being retried
       waits should not be empty
       waits.max should be >= 1.second
+      // so no allocation of the restarted node's shards failed
+      failedAllocations.asScala.toSeq shouldBe empty
 
   atest("after a crash, unflushed documents come back from the Aspen translog"):
     withCluster(3, restartOptions): cluster =>

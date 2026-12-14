@@ -24,9 +24,11 @@ import scala.util.Try
 class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
   /** A plugin whose connection attempts fail while `failing` is set, and otherwise use the test system's client */
   private class TestPlugin(failing: AtomicBoolean, attempts: AtomicInteger,
-                           gate: CountDownLatch = CountDownLatch(0)) extends AspenEnginePlugin:
+                           gate: CountDownLatch = CountDownLatch(0),
+                           applierWait: FiniteDuration = 10.seconds) extends AspenEnginePlugin:
     override protected def aspenRetryFloor: FiniteDuration = 300.millis
     override protected def aspenConnectWait: FiniteDuration = 10.seconds
+    override protected def aspenApplierConnectWait: FiniteDuration = applierWait
 
     override protected def newAspenNode(settings: Settings, environment: Environment,
                                         nodeId: String): Option[AspenNode] =
@@ -103,6 +105,29 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
         val dir = newDirectory(factoryOf(plugin))
         try dir.options.holder shouldBe nodeId
         finally dir.close()
+
+  atest("a shard waits at most the applier's connect wait (2 s) for an attempt that does not complete"):
+    val gate = CountDownLatch(1)
+    blockingly:
+      try
+        withPlugin(TestPlugin(AtomicBoolean(false), AtomicInteger(), gate, AspenDirectoryFactory.ConnectWait)):
+          (plugin, _) =>
+            val start = System.nanoTime()
+            val e = intercept[IOException](newDirectory(factoryOf(plugin)))
+            val took = (System.nanoTime() - start).nanos
+            e.getMessage should include("cannot reach the Aspen system")
+            e.getMessage should include("no connection within 2 seconds")
+            took should be >= 2.seconds
+            took should be < 5.seconds
+      finally gate.countDown()
+
+  atest("a client config file outside the node's config directory fails createComponents"):
+    blockingly:
+      val e = intercept[IllegalArgumentException]:
+        withPlugin(TestPlugin(AtomicBoolean(false), AtomicInteger()),
+          configured.put(AspenNodeSettings.ClientConfig.getKey, "/etc/aspen-client.yaml"))((_, _) => ())
+      e.getMessage should include(AspenNodeSettings.ClientConfig.getKey)
+      e.getMessage should include("config directory")
 
   atest("a failed attempt is not retried before the retry floor"):
     val failing = AtomicBoolean(true)

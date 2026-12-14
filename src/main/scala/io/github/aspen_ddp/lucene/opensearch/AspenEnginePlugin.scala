@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
+import org.apache.logging.log4j.LogManager
 import org.opensearch.cluster.routing.allocation.decider.AllocationDecider
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.cluster.NamedDiff
@@ -44,11 +45,16 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
   /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
   private lazy val aspenPool = Executors.newCachedThreadPool(AspenEnginePlugin.daemonThreads("aspen-node"))
 
+  /** `aspenPool` as an `ExecutionContext` that logs uncaught failures through log4j, not to stderr */
+  private lazy val aspenContext: ExecutionContext =
+    ExecutionContext.fromExecutorService(aspenPool, AspenEnginePlugin.reportFailure)
+
   override def getSettings: java.util.List[Setting[?]] =
     (AspenEnginePlugin.Enabled +: AspenNodeSettings.all).asJava
 
-  /** Validates the node settings (bad values fail startup) and starts connecting to Aspen in the background: an
-    * unreachable Aspen system fails only Aspen shards, until it is reachable
+  /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup)
+    * and starts connecting to Aspen in the background: an unreachable Aspen system fails only Aspen shards, until it is
+    * reachable
     */
   override def createComponents(client: Client, clusterService: ClusterService, threadPool: ThreadPool,
                                 resourceWatcherService: ResourceWatcherService, scriptService: ScriptService,
@@ -59,9 +65,10 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
       : java.util.Collection[Object] =
     val settings = environment.settings
     if AspenNodeSettings.ClientConfig.get(settings).nonEmpty then
+      AspenNodeSettings.clientConfigPath(settings, environment.configDir)
       AspenNodeSettings.indexConfig(settings)
       val nodeId = nodeEnvironment.nodeId
-      given ExecutionContext = ExecutionContext.fromExecutorService(aspenPool)
+      given ExecutionContext = aspenContext
       val connection = AspenNodeConnection(
         () => newAspenNode(settings, environment, nodeId).getOrElse(throw new IllegalStateException(
           s"${AspenNodeSettings.ClientConfig.getKey} is not set")),
@@ -75,11 +82,23 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
   /** The least time between a failed connection attempt and the next; tests shorten it */
   protected def aspenRetryFloor: FiniteDuration = 5.seconds
 
-  /** How long a shard waits for a connection attempt in progress; tests shorten it */
+  /** How long `aspenNode()` waits for a connection attempt in progress, off the cluster applier thread (index deletion,
+    * on the `generic` pool); tests shorten it
+    */
   protected def aspenConnectWait: FiniteDuration = 30.seconds
 
+  /** How long a shard's `newDirectory`, on the cluster applier thread, waits for a connection attempt in progress
+    * (`AspenDirectoryFactory.ConnectWait`); tests change it
+    */
+  protected def aspenApplierConnectWait: FiniteDuration = AspenDirectoryFactory.ConnectWait
+
+  /** How long a shard's `newDirectory`, on the cluster applier thread, may take to open or create its Aspen index and
+    * open its directory (`AspenDirectoryFactory.OpenTimeout`); tests change it
+    */
+  protected def aspenOpenTimeout: FiniteDuration = AspenDirectoryFactory.OpenTimeout
+
   /** The node's Aspen client and shard index configuration, or `None` when `aspen.client.config` is empty. Opens the
-    * client as Aspen's command-line client does, from the client config file (relative to the node's config directory);
+    * client as Aspen's command-line client does, from the client config file (under the node's config directory);
     * blocks, and fails if Aspen cannot be reached. Runs on the plugin's pool, in the background of node startup and
     * again on demand after a failure. Tests override it to use an in-memory Aspen system's client
     */
@@ -89,28 +108,38 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
       None
     else
       val config = AspenNodeSettings.indexConfig(settings)
-      val path = os.Path(environment.configDir.resolve(configFile).toAbsolutePath.normalize)
+      val path = os.Path(AspenNodeSettings.clientConfigPath(settings, environment.configDir))
       val (client, network, _) = ClientSession.createAspenClient(ClientSession.open(path, None))
-      // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
-      // nothing reaches a pool other than the bootstrap pool
-      network.startIoThread(client)
       val release = () =>
         Try(client.shutdown())
         Try(network.shutdown(1.second))
         ()
-      Some(new AspenNode(client, config, AspenNode.directoryOptions(nodeId), release)(
-        using ExecutionContext.fromExecutorService(aspenPool)))
+      // Released if anything from here fails, or each retry would leak a client and its QUIC network
+      try
+        // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
+        // nothing reaches a pool other than the bootstrap pool
+        network.startIoThread(client)
+        Some(new AspenNode(client, config, AspenNode.directoryOptions(nodeId), release)(using aspenContext))
+      catch
+        case e: Throwable =>
+          release()
+          throw e
 
-  /** The node's `AspenNode`, for whatever needs the node's Aspen client (shards, index deletion): `None` on a node
-    * without `aspen.client.config`; otherwise waits up to `aspenConnectWait` for the connection, and fails
-    * `IOException` if Aspen cannot be reached (see `AspenNodeConnection.node`)
+  /** The node's `AspenNode`, for what needs the node's Aspen client off the cluster applier thread (index deletion):
+    * `None` on a node without `aspen.client.config`; otherwise waits up to `aspenConnectWait` for the connection, and
+    * fails `IOException` if Aspen cannot be reached (see `AspenNodeConnection.node`)
     */
   def aspenNode(): Option[AspenNode] = aspenConnection.map(_.node())
 
-  /** The `aspen` store type: an `AspenDirectory` per shard over the node's client */
+  /** As `aspenNode()`, waiting up to `within` for the connection */
+  private def aspenNode(within: FiniteDuration): Option[AspenNode] = aspenConnection.map(_.node(within))
+
+  /** The `aspen` store type: an `AspenDirectory` per shard over the node's client, within the cluster applier
+    * thread's bounds (`aspenApplierConnectWait`, `aspenOpenTimeout`)
+    */
   override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenStoreSettings.StoreType,
-      AspenDirectoryFactory(() => aspenNode()))
+      AspenDirectoryFactory(aspenNode(_), aspenApplierConnectWait, aspenOpenTimeout))
 
   /** `AspenDeletions`, the cluster-state custom of Aspen indices awaiting deletion, and its diff */
   override def getNamedWriteables: java.util.List[NamedWriteableRegistry.Entry] =
@@ -154,6 +183,11 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
       Optional.empty[TranslogProvider]()
 
 object AspenEnginePlugin:
+  private val log = LogManager.getLogger(classOf[AspenEnginePlugin])
+
+  /** Logs a failure no callback of the plugin's pool handled */
+  private def reportFailure(e: Throwable): Unit = log.warn("Uncaught failure in the Aspen plugin's thread pool", e)
+
   /** Daemon threads, so the node's Aspen work never holds the JVM up */
   private def daemonThreads(prefix: String): ThreadFactory = new ThreadFactory:
     private val count = AtomicInteger()

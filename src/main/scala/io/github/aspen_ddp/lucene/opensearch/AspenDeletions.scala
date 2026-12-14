@@ -11,8 +11,9 @@ import scala.jdk.CollectionConverters.*
 
 /** The Aspen indices awaiting deletion of their shards' Aspen indexes, kept in cluster state by the elected cluster
   * manager (`AspenIndexCleaner`): each deleted `index.aspen.enabled` index's UUID and shard count, which index
-  * tombstones do not carry. Persisted with the gateway metadata, so a full cluster restart keeps it; not in snapshots
-  * nor in the cluster state API. See "Deleting Aspen indexes" in docs/Design.md
+  * tombstones do not carry. Persisted with the gateway metadata, so a full cluster restart keeps it, and returned by
+  * the cluster state API (`metadata.aspen_deletions`), so operators can see pending deletions; not in snapshots. See
+  * "Deleting Aspen indexes" in docs/Design.md
   *
   * @param pending index UUID to number of shards
   */
@@ -24,7 +25,7 @@ final case class AspenDeletions(pending: Map[String, Int])
   /** As other customs added in 3.x: every node of a cluster on the fork runs at least 3.0 */
   override def getMinimalSupportedVersion: Version = Version.V_3_0_0
 
-  override def context(): EnumSet[Metadata.XContentContext] = EnumSet.of(Metadata.XContentContext.GATEWAY)
+  override def context(): EnumSet[Metadata.XContentContext] = Metadata.API_AND_GATEWAY
 
   override def writeTo(out: StreamOutput): Unit =
     out.writeVInt(pending.size)
