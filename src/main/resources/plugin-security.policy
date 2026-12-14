@@ -1,4 +1,6 @@
-// Empty for now: the Aspen network permissions (the AspenClient's sockets) are added with the store plugin, Todo.txt
-// item 1, which is the first part to connect to an Aspen system from a running node
+// What the node's Aspen client needs, found by running the plugin against an Aspen system
+// (scripts/check-plugin-aspen.sh); see docs/Design.md, "Runtime permissions"
 grant {
+  // The client fetches the bootstrap config from an Aspen host over HTTP (TCP)
+  permission java.net.SocketPermission "*", "connect,resolve";
 };

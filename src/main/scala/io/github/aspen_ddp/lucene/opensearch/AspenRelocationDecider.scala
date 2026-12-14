@@ -4,7 +4,7 @@ import org.opensearch.cluster.routing.{RoutingNode, ShardRouting}
 import org.opensearch.cluster.routing.allocation.RoutingAllocation
 import org.opensearch.cluster.routing.allocation.decider.{AllocationDecider, Decision}
 
-/** Refuses relocating the shards of `index.aspen.enabled` indices until replicas exist (Todo.txt item 2): moving a
+/** Refuses relocating the shards of `index.aspen.enabled` indices until replicas exist (Todo.txt item 1): moving a
   * shard means opening its Aspen index on another node while the old node's writer is still live. The paths:
   * `canRebalance` (the balancer's rebalancing), `canMoveAway` (the balancer moving a shard off a node that cannot keep
   * it, such as an exclude filter), `canAllocate(started shard)` (the target of any relocation, including a reroute

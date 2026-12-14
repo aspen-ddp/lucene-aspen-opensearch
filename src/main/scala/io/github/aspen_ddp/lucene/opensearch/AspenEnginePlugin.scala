@@ -91,6 +91,9 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
       val config = AspenNodeSettings.indexConfig(settings)
       val path = os.Path(environment.configDir.resolve(configFile).toAbsolutePath.normalize)
       val (client, network, _) = ClientSession.createAspenClient(ClientSession.open(path, None))
+      // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
+      // nothing reaches a pool other than the bootstrap pool
+      network.startIoThread(client)
       val release = () =>
         Try(client.shutdown())
         Try(network.shutdown(1.second))

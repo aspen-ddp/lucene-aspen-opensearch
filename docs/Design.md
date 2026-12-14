@@ -8,9 +8,11 @@ where they and this document differ, this document and the code are current.
 **Status:** the translog is implemented: the fork's translog provider, `AspenEnginePlugin`, `AspenTranslogProvider`
 and `AspenTranslogManager`, tested at the engine level on an in-memory Aspen system, crash and takeover included. It
 was specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising
-`2026-12-12-opensearch-translog-design.md`. The store plugin is partly implemented (the `aspen` store type, the node's
-client, a directory per shard and index deletion; allocation is planned); copy-free replicas and fast failover are
-planned, outlined below and in `Todo.txt` (items 1 to 3).
+`2026-12-12-opensearch-translog-design.md`. The store plugin is implemented, as specified in
+`docs/superpowers/specs/2026-12-13-store-plugin-design.md`: the `aspen` store type, the node's Aspen client, an
+`AspenDirectory` per shard, restarts, the relocation refusal and index deletion, tested on an in-process cluster over
+an in-memory Aspen system and run against a real one (`scripts/check-plugin-aspen.sh`). Copy-free replicas and fast
+failover are planned, outlined below and in `Todo.txt` (items 1 and 2).
 
 ## What it is
 
@@ -38,7 +40,7 @@ How lucene-aspen's parts map onto OpenSearch's:
 | OpenSearch | Route B |
 |---|---|
 | local translog, or remote translog in an object store | `AspenTranslogManager` over an `AspenLog` |
-| shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard on a shared Aspen index |
+| shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard (the store plugin), on an Aspen index replicas will open in place instead of copying it (planned) |
 | segment replication: replicas copy each refresh's new files | replicas open each published refresh in place through `AspenNrtReaderManager`, at the primary's refresh cadence (about a second), without committing that often (planned) |
 | hot tier (local disk) | lucene-aspen's mirror mode: a local copy of each commit read through `MMapDirectory` |
 | warm tier (remote data, cached on disk) | lucene-aspen's remote mode: block reads from Aspen through a block cache (no on-disk tier yet) |
@@ -52,7 +54,7 @@ Route B needs seams OpenSearch keeps from plugins: on stock OpenSearch the trans
 local translog file, and copy-free replicas could not be built cleanly at all. Changes to OpenSearch are made on its
 branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
 OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
-item 5). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
 
 - **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
   a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,
@@ -60,7 +62,7 @@ item 5). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   `NoOpEngine` of a closed index) it also reads the translog's stats and trims it. Every place OpenSearch read or
   created local translog files goes through it; OpenSearch's own behaviour is the default provider
   (`LocalTranslogProvider`, which keeps the code those places ran). Plugin providers are allowed only for
-  document-replication `InternalEngine` indices on a local store until item 2, and not with a plugin's custom
+  document-replication `InternalEngine` indices on a local store until item 1, and not with a plugin's custom
   `TranslogDeletionPolicyFactory`, which a plugin provider would ignore. `Store.trimUnsafeCommits(Path)` stays,
   deprecated, beside the new `trimUnsafeCommits(long)`, so the public API stays compatible (`:server:japicmp`).
 - **Remote data location (implemented):** `IndexStorePlugin.DirectoryFactory.isDataRemote(IndexSettings)` (default
@@ -70,7 +72,7 @@ item 5). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   with `IndexDataLocation.REMOTE`, as it already did for searchable snapshot indices, and at node startup the gateway
   (`TransportNodesGatewayStartedShardHelper`) reports such a copy without opening a local Lucene index, which a shard
   in Aspen does not have. Factories that do not override it, OpenSearch's own included, behave as before.
-- **A store shared with the primary (planned, item 2):** a replica mode in which replicas neither commit nor copy files.
+- **A store shared with the primary (planned, item 1):** a replica mode in which replicas neither commit nor copy files.
   Needs its own spec.
 
 ## The translog (implemented)
@@ -80,11 +82,11 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
 - The engine is OpenSearch's own `InternalEngine`. `AspenEnginePlugin` returns an `AspenTranslogProvider` when the final
   index setting enabling Aspen is set; the provider creates an `AspenTranslogManager` for the shard's `AspenDirectory`,
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
-  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until items 1 and
-  2, the plugin refuses replicas and resize for these indices.
+  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until item 1,
+  the plugin refuses replicas and resize for these indices.
 - `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and `Final`: an index
   never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an `AspenTranslogProvider` when
-  it is true. Until items 1 and 2 lift them, two refusals apply, at different places. The setting's own validator, run
+  it is true. Until item 1 lifts them, two refusals apply, at different places. The setting's own validator, run
   on the request's settings, refuses `index.number_of_replicas` above 0 (`index.aspen.enabled requires
   index.number_of_replicas = 0: replicas of Aspen indices are not supported yet`); OpenSearch's default is 1, so an
   index created without an explicit `index.number_of_replicas: 0` is refused too. It also refuses an enabled
@@ -241,13 +243,13 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   tragic exception, which fails the engine so it cannot flush; the new engine sees none of it.
 - No work-arounds: no reflection and no local translog files, through the fork's translog provider.
 
-## The store plugin (partly implemented)
+## The store plugin (implemented)
 
 An `IndexStorePlugin` whose directory factory returns an `AspenDirectory` per shard, enabled by the same index setting
 as the engine; one `AspenClient` per node from node settings; a fixed mapping from shard (index UUID, shard number) to
 Aspen index, created at the shard's first allocation and deleted with the OpenSearch index by the cluster manager.
-Relocation and restarts reopen the index and replay the translog instead of copying files. See `Todo.txt` item 1 and
-`docs/superpowers/specs/2026-12-13-store-plugin-design.md`.
+Restarts reopen the index and replay the translog instead of copying files; relocation is refused until copy-free
+replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store-plugin-design.md`.
 
 - **Store type (implemented).** `AspenEnginePlugin` is also the `IndexStorePlugin`, with one directory factory,
   `AspenDirectoryFactory`, under `index.store.type: aspen`. An `IndexSettingProvider` adds `index.store.type: aspen` to
@@ -262,12 +264,14 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   - `aspen.index.chunk_size`: new shard indexes' chunk size, default `8mb` (`IndexConfig`'s default).
 
   Operational requirement: every node that may host Aspen shards, or be elected cluster manager, needs these settings,
-  with the same allocators.
+  with the same values (see Operational requirements below).
 - **One client per node (implemented).** `createComponents` validates the node settings (a malformed allocator or
   chunk size fails node startup: that is configuration) and, if `aspen.client.config` is set, starts connecting in the
   background, never blocking startup. The connection is one shared, memoized attempt (`AspenNodeConnection`) to open
   the client as Aspen's command-line client does (`ClientSession.open` then `ClientSession.createAspenClient`, which
-  fetches the bootstrap config). An Aspen system that is unreachable while the cluster starts therefore keeps only
+  fetches the bootstrap config, then `NetworkPlugin.startIoThread(client)`, which gives the network the client its
+  pool and host lookups use: without it nothing but the bootstrap pool can be reached, which only the run against a
+  real Aspen system showed). An Aspen system that is unreachable while the cluster starts therefore keeps only
   Aspen shards down, not the nodes (cluster managers included) nor other indices: a failed attempt is logged at warn
   with its cause, and replaced by a new attempt on the next demand, no sooner than 5 s after the failure. A shard
   waits up to 30 s for an attempt in progress, then fails with an `IOException` saying the node cannot reach the Aspen
@@ -275,7 +279,7 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   client is held in an `AspenNode` with the shard index configuration, the directory options and the plugin's pool of
   daemon threads (a cached pool, as lucene-aspen's blocking calls must not starve the context their callbacks need),
   which runs the attempts and is the directories' `ExecutionContext`. `AspenEnginePlugin.aspenNode()` is the one
-  accessor, for shards and later for index deletion. Crash-only: `Plugin.close` releases the client and its network
+  accessor, for shards and for index deletion. Crash-only: `Plugin.close` releases the client and its network
   if they connected, best-effort, and nothing depends on it. `newAspenNode` is the overridable factory method tests
   replace to use an in-memory Aspen system's client.
 - **Shard to Aspen index (implemented).** Each shard's Aspen index is named `opensearch/<index UUID>/<shard number>`
@@ -311,7 +315,7 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   gone, as a local copy's would be. `allocate_stale_primary` recovers the Aspen index as it is (`EXISTING_STORE`, with
   a new history UUID), translog replay included; as every copy of a shard is the one Aspen index, the "stale" copy is
   in fact the latest, and nothing in Aspen is lost.
-- **Relocation refused (implemented).** Until copy-free replicas exist (`Todo.txt` item 2), `AspenRelocationDecider`
+- **Relocation refused (implemented).** Until copy-free replicas exist (`Todo.txt` item 1), `AspenRelocationDecider`
   (`aspen_relocation`, registered through `ClusterPlugin.createAllocationDeciders`) refuses moving the shards of
   `index.aspen.enabled` indices, with the message `shards of index.aspen.enabled indices cannot be relocated yet`:
   `canRebalance(shard)` and `canMoveAway` are `NO` (the balancer's rebalancing, and moving a shard off a node that may
@@ -357,7 +361,7 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   crashed node's lease keeps a deletion pending (five nodes, so a majority remains), and the new cluster manager
   completes it; deletes past a straggler's renewing lease with a forced delete, about `leaseExpiry + 5 s` (8.1 s)
   after the deletion; and deletes a non-Aspen index together with an Aspen one, adding only the Aspen one's entry.
-- **End-to-end tests (implemented: creating, indexing and searching).** `TestCluster` runs a few OpenSearch nodes
+- **End-to-end tests (implemented).** `TestCluster` runs a few OpenSearch nodes
   (`MockNode`s) in the test JVM over one in-memory Aspen system, which `TestAspenPlugin`'s `newAspenNode` finds through
   a test-only node setting (`aspen.test.system`, an id in the `TestAspenSystems` registry); the node's
   `aspen.client.config` is a dummy, as only its being set matters. OpenSearch's `InternalTestCluster` is not used: it
@@ -371,14 +375,68 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   `TestAspenSystems.crash` stops its lease renewal and makes it fail writes (so closing the node cannot commit, as a
   dead process would not) and release nothing on close, leaving the fence held. Each restart gets every document back
   (after the crash, unflushed ones from the translog), on the same node, without a reroute.
-- **Planned:** placing Aspen shards only on nodes with a client (an allocation decider), and the cluster tests of
-  relocation.
+- **Runtime permissions (implemented).** OpenSearch 3.x runs on JDK 24+, which has no security manager; in its place
+  the distribution starts with OpenSearch's Java agent (`-javaagent:agent/opensearch-agent.jar` in `jvm.options`,
+  `libs/agent-sm` in the fork), which enforces each plugin's `plugin-security.policy` on socket connects
+  (`SocketChannel` and `Socket`, not UDP `DatagramChannel`s), file operations (`Files`, `FileChannel`,
+  `FileSystemProvider`) and `System.exit`/`Runtime.halt`; the agent checks no other kind of permission. Running the
+  plugin against an Aspen system (`scripts/check-plugin-aspen.sh`) found one denial, and the policy grants exactly it:
+  - `java.net.SocketPermission "*", "connect,resolve"`: the client's HTTP fetch of the bootstrap config from an Aspen
+    host (`Denied access to: 127.0.0.1:<http-port>`). Any host, as Aspen's hosts are whatever the client config and
+    the bootstrap config name. Aspen's data traffic is QUIC over UDP, which the agent does not check.
+  - Reading the client config file needs no grant while it is under the node's config directory, which OpenSearch lets
+    every plugin read (`path.conf`, `read,readlink`). A config file elsewhere (an absolute `aspen.client.config`) is
+    denied: keep it under the config directory.
+  - Writing the client config file is **not granted**. Aspen's client rewrites the file when the bootstrap config's
+    host list differs from the cached one; under OpenSearch that write is denied (`Denied WRITE access to file:
+    .../config/atomic-...`, checked by listing a dead host in the file), and Aspen prints only a warning (`could not
+    update cached bootstrap hosts`) and keeps running on the fetched list. The cost: after Aspen's hosts change, the
+    file's `bootstrap-hosts` is not refreshed, so operators keep at least one live host in it. Granting write to the
+    config directory would let the plugin rewrite any of the node's configuration.
+- **Native libraries (checked).** In the run against a real Aspen system, Netty's QUIC library (quiche, without which
+  Aspen's client cannot start: `QUIC is not available on this platform`), Netty's epoll transport and zstd-jni (from
+  OpenSearch's `lib/`) were all loaded in the node's process (`/proc/<pid>/maps`). Netty extracts its libraries from
+  the plugin jar's `META-INF/native/` into OpenSearch's temp directory, which OpenSearch lets plugins write, and needs
+  no grant. The assembly first discarded `META-INF/native/` with the rest of `META-INF/`, which only that run showed;
+  `build.sbt` now keeps it.
+- **A real Aspen system (implemented).** `scripts/check-plugin-aspen.sh <opensearch-checkout> <aspen-checkout>`
+  bootstraps a one-host Aspen system with the Aspen checkout's `aspen` launcher (ports 47750 UDP, 47751 and 47752
+  TCP, away from Aspen's defaults), creates a replicated pool for shard indexes, installs the plugin zip into a copy of
+  the fork's local distribution and starts a node (ports 19210 and 19310) with `aspen.client.config` (the bootstrap's
+  client config, copied into the node's config directory) and both allocators set to the pool. It then creates an
+  `index.aspen.enabled` index (two shards), checks the `aspen` store type, indexes and searches a document, checks
+  that no local `index` or `translog` directory exists under the shard paths, checks that quiche is loaded (and reports
+  epoll and zstd-jni), deletes the index and waits for its `aspen_deletions` entry to go, and fails on any `Denied` or
+  `SecurityException` in the node's logs. It refuses to start if any of its ports is in use (an Aspen host or node
+  there is someone else's), keeps everything in a temporary directory, and stops both processes on exit. Run it after
+  `sbt pluginZip` and after any change to the client path, the policy or dependencies.
+- **Operational requirements.**
+  - Every node of the cluster runs the plugin, whether or not it hosts Aspen shards: the `aspen_deletions` custom is
+    part of the cluster state on the wire, and a node without the plugin cannot read it.
+  - Every node that may host Aspen shards, or be elected cluster manager, has `aspen.client.config` and the allocator
+    settings, with the same values, and every node uses the same lease options and Aspen settings: the deletion's force
+    deadline is the cluster manager's own `leaseExpiry` plus a margin, which is safe only if no node's leases are
+    longer.
+  - The client config file lives under the node's config directory and holds at least one live Aspen host (Runtime
+    permissions above).
+- **Known limitations.**
+  - `RemoveCorruptedShardDataCommand` (`opensearch-shard remove-corrupted-data`) rewrites the shard's state file
+    with the default `IndexDataLocation.LOCAL`, as it does for searchable snapshot indices (existing OpenSearch
+    behaviour). Run on an Aspen shard, it makes the gateway look for a local Lucene index, find none and reject the
+    copy. It has nothing to repair on an Aspen shard anyway.
+  - Opening a shard's directory runs on the cluster applier thread (`newDirectory`): it may wait up to 30 s for a
+    connection attempt in progress (`aspenConnectWait`), then up to 8 × `ioTimeout` (60 s by default) for the open or
+    create, so an Aspen system that is slow or unreachable can hold up cluster state application on that node for that
+    long. Within 5 s of a failed connection attempt, it fails at once instead.
+  - Nothing keeps Aspen shards off nodes without `aspen.client.config`: one placed there fails, and allocation retries
+    elsewhere until `index.allocation.max_retries` runs out (an allocation decider could refuse such nodes; not
+    planned yet, as the operational requirement above covers it).
 
 ## Copy-free replicas and promotion (planned)
 
 Replica shards open the primary's index read-only through `AspenNrtReaderManager`; the primary publishes each refresh
 with `AspenNrtPublisher`. Promotion takes `write.lock` on the replica's own directory, replays the translog from the
-last commit's position and switches engines. Needs a spec first. See `Todo.txt` items 2 and 3.
+last commit's position and switches engines. Needs a spec first. See `Todo.txt` items 1 and 2.
 
 ## Constraints
 
@@ -392,11 +450,15 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
     `shadedPackages`, each beside the jar in OpenSearch's `lib/` it clashes with. That list is the only one.
   - zstd-jni is left out of the zip and taken from OpenSearch's `lib/`: its JNI methods are bound by class name, so it
     cannot be shaded.
-  - Netty is bundled unshaded: OpenSearch keeps Netty in its `modules/`, not `lib/`, so it does not clash.
+  - Netty is bundled unshaded: OpenSearch keeps Netty in its `modules/`, not `lib/`, so it does not clash. Its native
+    libraries (`META-INF/native/`: quiche for QUIC, the epoll transport) are kept in the assembly, which discards the
+    rest of `META-INF/` (see "Native libraries" under the store plugin).
   `scripts/check-plugin-loads.sh <opensearch-checkout>` installs the zip into a copy of the local distribution, starts
   a node on ports 19200 and 19300 (it fails at once if either is in use) and checks for jar hell, OpenSearch's
   `loaded plugin` line and the plugin's `LinkageCheck` line (which loads classes of each bundled library at start).
-  Rerun it after any dependency bump.
+  Rerun it after any dependency bump. It needs no Aspen system (no `aspen.client.config`: the plugin loads with no
+  client), so it proves only that classes load; `scripts/check-plugin-aspen.sh` (under the store plugin) runs the
+  client, its permissions and its native libraries against a real Aspen system.
 - **Classloaders.** A plugin's classes are in their own classloader, so nothing package-private in OpenSearch can be
   implemented or called from here. What the plugin needs is made public in the fork, as extension points, rather than
   reached by reflection.
@@ -409,7 +471,7 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 - **Takeover reads the retained translog.** A new primary reads every operation after the last commit's local
   checkpoint from Aspen, so failover time grows with what was indexed since the last flush
   (`index.translog.flush_threshold_size`, 512 MiB by default).
-- **Failover waits for the lease** until `Todo.txt` item 3 lands: a crashed primary's `write.lock` can be taken only
+- **Failover waits for the lease** until `Todo.txt` item 2 lands: a crashed primary's `write.lock` can be taken only
   once its lease expires (30 s by default).
 - **Oversized operations are chunked, not atomic.** An operation larger than `AspenLog`'s record limit (16 MiB by
   default) is split across several records, which may commit in separate Aspen transactions; a writer that breaks
@@ -418,8 +480,9 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 
 ## Open work
 
-See `Todo.txt`, in priority order: the store plugin, copy-free replicas and promotion, failover in seconds, caches and
-prewarming, and upstream OpenSearch changes. Each item lists what it needs from lucene-aspen.
+See `Todo.txt`, in priority order: copy-free replicas and promotion (which also lifts the relocation refusal),
+failover in seconds (with a lost primary allocated on any node), caches and prewarming, and upstream OpenSearch
+changes. Each item lists what it needs from lucene-aspen.
 
 Known gaps in deleting Aspen indexes (see "Deleting Aspen indexes" under the store plugin), both left open; the remedy
 for both is an orphan sweep run by the cluster manager, deleting any `opensearch/<uuid>/*` Aspen index whose UUID is

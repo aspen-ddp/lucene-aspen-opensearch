@@ -46,6 +46,9 @@ lazy val root = (project in file(".")).
     assembly / assemblyMergeStrategy := {
       case PathList("META-INF", "versions", _*) => MergeStrategy.first
       case PathList("META-INF", "services", _*) => MergeStrategy.concat
+      // Netty's native libraries (QUIC's quiche, which Aspen's client cannot run without, and the epoll transport):
+      // Netty loads them from here. Each platform's file has its own name
+      case PathList("META-INF", "native", _*)   => MergeStrategy.first
       case PathList("META-INF", _*)             => MergeStrategy.discard
       case "module-info.class"                  => MergeStrategy.discard
       case _                                    => MergeStrategy.first
