@@ -195,7 +195,8 @@ item 3). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   newest commit for the reset, a shared-store copy whose engine is a read-only replica's (a promoted replica, or a
   relocation target becoming writeable) keeps that engine serving searches, and polling, until the new engine is created
   and has replayed the translog, then swaps it in and closes it: the newest commit may be far behind the point the
-  replica showed, and creating the engine may wait for an old primary's lock (at once at a higher term, for its lease at an equal one). Meanwhile index commits and catalog
+  replica showed, and creating the engine may wait for an old primary's lock (at once at a higher term, for its lease
+  at an equal one). Meanwhile index commits and catalog
   snapshots (a snapshot, `snapshotStoreMetadata`) are acquired from the new engine, whose deletion policy holds them,
   ignoring `flushFirst` (the engine refuses flushes until its replay is done), as the interim engine of other resets
   delegates them; before the new engine exists (while it waits for `write.lock`) they are refused with
@@ -733,10 +734,19 @@ account of what this changes.
   the lock, and the engine would then wait for it or fail, as without this step. A promoted primary therefore takes
   `write.lock` twice: at once because its term is higher, then at once again because the terms are now equal and the lock
   is released. `AspenEngineCrashSuite` covers the flush during the
-  wait; `AspenPromotionSuite` covers promotion after a primary's node crashes (every acknowledged write, unrefreshed
+  wait, which happens only at an equal term (an aborted hand-off, or a recovery at an unchanged term), and a higher
+  term taking the lock from a live engine; `AspenPromotionSuite` covers promotion after a primary's node crashes (every
+  acknowledged write, unrefreshed
   and uncommitted ones included, is on the new primary; replica searches keep succeeding; no failed allocation).
 - **Takeovers are ordered by primary term (implemented).** The shard directory's lock token is the primary term
-  (`AspenDirectory.setLockToken`, set by `AspenPrimaryEngine.fenceOtherWriters` and `createNewHistory`); lucene-aspen
+  (`AspenDirectory.setLockToken`, set by `AspenPrimaryEngine.fenceOtherWriters` and `createNewHistory`, and, when the
+  directory is created, by `AspenDirectoryFactory.newDirectory` to the index metadata's term for the shard, which
+  every primary assignment raises and which is current when the shard is created). That first setting is for the
+  `write.lock` takers OpenSearch runs itself on a new directory, which would otherwise hold token 0 below the fence's:
+  a closed index's `NoOpEngine` (`ReadOnlyEngine` takes the lock), and a forced `allocate_empty_primary` or
+  `allocate_stale_primary` (`Store.createEmpty` and `bootstrapNewHistory` run an `IndexWriter` before
+  `createNewHistory`). `AspenRestartSuite` closes and reopens an index, and forces an empty primary on another node
+  after a crash, with no lock wait; lucene-aspen
   takes the lock at once for a higher token, fencing a live holder, follows its old rules for an equal one, and fails
   `LockSuperseded` (an `IOException`, so `EngineCreationFailureException` for an engine) for a lower one. A directory
   refuses to lower its own token (`IllegalArgumentException`, also `EngineCreationFailureException`). What each case
@@ -798,12 +808,13 @@ account of what this changes.
   builds an `AspenPrimaryEngine`: it fences the old primary (above) at once, whether it crashed or is only partitioned, and replays
   the whole translog above the last commit (operations already in Lucene are skipped). Under `Durability.REQUEST` every
   acknowledged write was a fenced `AspenLog` append before its acknowledgement, so the new primary has all of them,
-  unrefreshed and uncommitted ones included. While it waits for the lock and replays, the promoted copy keeps its
-  replica engine (the fork's reset, above), so its searches keep showing the last published point it had, never the
-  older newest commit (`AspenPromotionSuite`: a promoted copy searched through the lease wait never shows fewer
+  unrefreshed and uncommitted ones included. While it takes the lock (at once at a higher term) and replays, the
+  promoted copy keeps its replica engine (the fork's reset, above), so its searches keep showing the last published point it had, never the
+  older newest commit (`AspenPromotionSuite`: a promoted copy searched through the takeover never shows fewer
   documents than were published). The other replicas show the old primary's last published point until the new primary's
   first publish, once its replay is done. An old primary still alive (a partition) is fenced: its next append, commit or publish fails
-  `WriterFenced` and fails its engine. If the new engine cannot take the lock within `lockWait`, the engine reset fails
+  `WriterFenced` and fails its engine. If the new engine cannot take the lock (only at an equal term, within
+  `lockWait`; a lower term fails at once), the engine reset fails
   the shard and the cluster manager reallocates it.
 - **Relocation (implemented).** A relocation's target recovers as a replica does: copy-free (no files, no
   operations, no retention lease, nothing that takes `write.lock`), with an `AspenReplicaEngine`. At the hand-off the

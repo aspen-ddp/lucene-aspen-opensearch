@@ -75,6 +75,42 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
       count(cluster, "clean") shouldBe 100
       shardsOn(cluster, "clean", node) shouldBe owned
 
+  atest("a closed Aspen index opens again with every document"):
+    // Closing makes each shard's engine a `NoOpEngine`, whose `ReadOnlyEngine` takes `write.lock` itself on a new
+    // directory (token 0 until the factory sets the metadata's term), over a fence an engine's term has been stored in
+    withCluster(3, restartOptions): cluster =>
+      create(cluster, "closed", aspenIndex())
+      indexDocs(cluster, "closed", 100)
+      cluster.client().admin().indices().prepareClose("closed").get().isAcknowledged shouldBe true
+      cluster.waitForGreen("closed")
+      cluster.client().admin().indices().prepareOpen("closed").get().isAcknowledged shouldBe true
+      cluster.waitForGreen("closed")
+      count(cluster, "closed") shouldBe 100
+
+  atest("a forced empty primary on another node takes a crashed node's shard, and the index takes writes"):
+    // `allocate_empty_primary` runs `Store.createEmpty` (an `IndexWriter`) before the engine, on a new directory
+    withCluster(3, restartOptions): cluster =>
+      cluster.client().admin().indices().prepareCreate("forced").setSettings(
+        Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0)
+          .put(AspenEnginePlugin.Enabled.getKey, true).build()).get()
+      cluster.waitForGreen("forced")
+      indexDocs(cluster, "forced", 20)
+      val node = cluster.nodeOf("forced", 0)
+      cluster.crashNode(node)
+      val target = cluster.running.find(_ != node).get
+      val waitsBefore = TestAspenSystems.writeLockWaits(cluster.systemId, cluster.nodeName(target)).size
+      cluster.client(target).admin().cluster().prepareReroute()
+        .add(new org.opensearch.cluster.routing.allocation.command.AllocateEmptyPrimaryAllocationCommand(
+          "forced", 0, cluster.nodeId(target), true)).get()
+      cluster.waitForGreen("forced")
+      cluster.nodeOf("forced", 0) shouldBe target
+      // The takeover did not wait for the crashed node's lease (a lock wait would be a second or more)
+      val waits = TestAspenSystems.writeLockWaits(cluster.systemId, cluster.nodeName(target)).drop(waitsBefore)
+      waits.foreach(w => assert(w < restartOptions.lockWait / 2, s"a write.lock wait of $w"))
+      cluster.client(target).prepareIndex("forced").setId("new").setSource(Map[String, Any]("n" -> -1).asJava)
+        .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get()
+      cluster.client(target).prepareGet("forced", "new").get().isExists shouldBe true
+
   atest("a node restarted after a crash recovers its shards once the lease expires, without retry_failed"):
     withCluster(3, restartOptions): cluster =>
       create(cluster, "crash", aspenIndex("index.translog.durability" -> "request"))

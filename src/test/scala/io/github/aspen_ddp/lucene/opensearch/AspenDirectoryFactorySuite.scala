@@ -31,6 +31,7 @@ class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
       .put(AspenEnginePlugin.Enabled.getKey, true)
       .put(IndexMetadata.SETTING_INDEX_UUID, uuid)
       .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+      .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 8)
       .build(),
     AspenEnginePlugin.Enabled)
 

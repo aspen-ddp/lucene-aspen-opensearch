@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, IndexNameInUse, NoSuchIndex}
-import org.apache.lucene.store.{Directory, LockFactory}
+import org.apache.lucene.store.{Directory, FilterDirectory, LockFactory}
 import org.opensearch.index.IndexSettings
 import org.opensearch.index.shard.ShardPath
 import org.opensearch.plugins.IndexStorePlugin
@@ -42,7 +42,10 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
     val n = node(connectWait).getOrElse(throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage))
     val name = AspenDirectoryFactory.indexName(indexSettings.getUUID, shardPath.getShardId.id)
     val opened = openDirectory(n, name)
-    try Await.result(opened, openTimeout)
+    try
+      val directory = Await.result(opened, openTimeout)
+      setLockToken(directory, indexSettings.getIndexMetadata.primaryTerm(shardPath.getShardId.id))
+      directory
     catch
       case _: TimeoutException =>
         // The open goes on in the background: a directory it opens after all is closed, releasing its lease
@@ -51,6 +54,17 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
           "on opening a shard's directory on the cluster applier thread); OpenSearch's allocation retries try again")
       case e: IOException => throw e
       case e: Exception => throw new IOException(s"Opening the Aspen directory of $name", e)
+
+  /** The directory starts at token 0, and the fence of a shard whose engine has run holds a primary term. Takers of
+    * `write.lock` that OpenSearch runs itself (a closed index's `ReadOnlyEngine`, a forced primary allocation's
+    * `createEmpty` and `bootstrapNewHistory`) would fail `LockSuperseded`. Every primary assignment raises the index
+    * metadata's term, which is current when the shard is created, so they hold the term of the assignment; the
+    * engine and history calls keep raising the token to the shard's term
+    */
+  private def setLockToken(directory: Directory, term: Long): Unit =
+    FilterDirectory.unwrap(directory) match
+      case dir: AspenDirectory => dir.setLockToken(term)
+      case _ => ()
 
   override def newFSDirectory(location: Path, lockFactory: LockFactory, indexSettings: IndexSettings): Directory =
     throw new UnsupportedOperationException(
