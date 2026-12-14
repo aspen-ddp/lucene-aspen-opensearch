@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, IndexConfig}
+import io.github.aspen_ddp.lucene.{AspenDirectory, BlockCache, IndexConfig, PrewarmOptions}
 import org.opensearch.cluster.metadata.IndexMetadata
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.{ClusterSettings, Settings}
@@ -37,14 +37,20 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
       if failing.get then
         throw new java.net.ConnectException("injected: Aspen is unreachable")
       Some(new AspenNode(client, IndexConfig(poolAllocatorId, poolAllocatorId, 4096),
-        AspenNode.directoryOptions(nodeId))(using executionContext))
+        nodeDirectoryOptions(nodeId))(using executionContext))
 
   private def allocator: String = s"pool:${radicle.poolId.uuid}"
 
   /** Runs `body` with a plugin whose `createComponents` ran with `settings` on a fresh node environment */
   private def withPlugin[T](plugin: AspenEnginePlugin, settings: Settings.Builder = configured)
                            (body: (AspenEnginePlugin, String) => T): T =
-    val home = Files.createTempDirectory("aspen-node-home")
+    withPluginEnv(plugin, settings)((p, env) => body(p, env.nodeId))
+
+  /** `withPlugin`, giving `body` the node environment, on `home` if given (which is then kept: the caller removes it) */
+  private def withPluginEnv[T](plugin: AspenEnginePlugin, settings: Settings.Builder = configured,
+                               existingHome: Option[Path] = None)
+                              (body: (AspenEnginePlugin, NodeEnvironment) => T): T =
+    val home = existingHome.getOrElse(Files.createTempDirectory("aspen-node-home"))
     // A seeded node id: OpenSearch's randomness otherwise needs its randomized test runner
     val s = settings.put(Environment.PATH_HOME_SETTING.getKey, home.toString)
       .put(NodeEnvironment.NODE_ID_SEED_SETTING.getKey, 42L).build()
@@ -54,11 +60,12 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
       // Never started: createComponents only registers the index cleaner on it
       val clusterService = new ClusterService(s, new ClusterSettings(s, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS), null)
       plugin.createComponents(null, clusterService, null, null, null, null, env, nodeEnv, null, null, null)
-      body(plugin, nodeEnv.nodeId)
+      body(plugin, nodeEnv)
     finally
       Try(plugin.close())
       Try(nodeEnv.close())
-      IOUtils.rm(home)
+      if existingHome.isEmpty then
+        IOUtils.rm(home)
 
   private def configured: Settings.Builder = Settings.builder()
     .put(AspenNodeSettings.ClientConfig.getKey, "aspen-client.yaml")
@@ -168,3 +175,60 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
         val e = intercept[IllegalStateException](newDirectory(factoryOf(plugin)))
         e.getMessage should include("aspen.client.config")
         attempts.get shouldBe 0
+
+  private def cacheFolder(env: NodeEnvironment): Path = env.nodeDataPaths()(0).resolve(AspenNodeCache.DiskFolder)
+
+  atest("without cache settings shard directories use the shared cache"):
+    blockingly:
+      withPlugin(TestPlugin(AtomicBoolean(false), AtomicInteger())): (plugin, _) =>
+        val dir = newDirectory(factoryOf(plugin))
+        try
+          dir.options.blockCache should be theSameInstanceAs BlockCache.shared
+          dir.options.prewarm shouldBe PrewarmOptions()
+        finally dir.close()
+
+  atest("cache settings give shard directories the node's cache and warming limits"):
+    blockingly:
+      val s = configured.put("aspen.cache.memory_size", "16mb").put("aspen.cache.disk_size", "8mb")
+        .put("aspen.prewarm.max_bytes", "1mb").put("aspen.prewarm.timeout", "1s")
+      withPluginEnv(TestPlugin(AtomicBoolean(false), AtomicInteger()), s): (plugin, env) =>
+        val dir = newDirectory(factoryOf(plugin))
+        try
+          dir.options.blockCache should not be theSameInstanceAs(BlockCache.shared)
+          dir.options.blockCache.memoryStats.capacity shouldBe 16L * 1024 * 1024
+          Files.isDirectory(cacheFolder(env)) shouldBe true
+          dir.options.prewarm shouldBe PrewarmOptions(1024 * 1024, 1.second)
+        finally dir.close()
+
+  atest("a connection retry reuses the node's cache"):
+    val failing = AtomicBoolean(true)
+    blockingly:
+      withPlugin(TestPlugin(failing, AtomicInteger()), configured.put("aspen.cache.disk_size", "8mb")): (plugin, _) =>
+        intercept[IOException](newDirectory(factoryOf(plugin)))
+        failing.set(false)
+        Thread.sleep(400)
+        val first = newDirectory(factoryOf(plugin))
+        val second = newDirectory(factoryOf(plugin))
+        try first.options.blockCache should be theSameInstanceAs second.options.blockCache
+        finally
+          first.close()
+          second.close()
+
+  atest("a new plugin on the same home reopens the disk tier"):
+    blockingly:
+      val home = Files.createTempDirectory("aspen-node-home")
+      try
+        val s = configured.put("aspen.cache.disk_size", "8mb")
+        withPluginEnv(TestPlugin(AtomicBoolean(false), AtomicInteger()), s, Some(home)): (_, env) =>
+          Files.isDirectory(cacheFolder(env)) shouldBe true
+        withPluginEnv(TestPlugin(AtomicBoolean(false), AtomicInteger()), s, Some(home)): (plugin, _) =>
+          val dir = newDirectory(factoryOf(plugin))
+          try dir.options.blockCache.memoryStats.capacity shouldBe BlockCache.DefaultMaxBytes
+          finally dir.close()
+      finally IOUtils.rm(home)
+
+  atest("a cluster-manager-only node builds no disk tier"):
+    blockingly:
+      val s = configured.put("aspen.cache.disk_size", "8mb").putList("node.roles", "cluster_manager")
+      withPluginEnv(TestPlugin(AtomicBoolean(false), AtomicInteger()), s): (_, env) =>
+        Files.exists(cacheFolder(env)) shouldBe false

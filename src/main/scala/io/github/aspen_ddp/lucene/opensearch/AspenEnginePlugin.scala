@@ -1,8 +1,11 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
+import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, PrewarmOptions}
 import org.apache.logging.log4j.LogManager
 import org.opensearch.cluster.NamedDiff
+import org.opensearch.cluster.node.DiscoveryNode
+import org.opensearch.monitor.jvm.JvmInfo
 import org.opensearch.cluster.metadata.{IndexMetadata, IndexNameExpressionResolver, Metadata}
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.{Setting, Settings}
@@ -41,6 +44,12 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
   /** The node's connection to Aspen, set once by `createComponents`; `None` on a node without `aspen.client.config` */
   @volatile private var aspenConnection: Option[AspenNodeConnection] = None
 
+  /** The node's own block cache (`Some(None)`: `BlockCache.shared`) and warming limits, set once by `createComponents`
+    * on a node with `aspen.client.config`; built there, not per connection attempt, as a retry would find the disk
+    * tier's lock held by the failed attempt's cache
+    */
+  @volatile private var nodeCache: Option[(Option[BlockCache], PrewarmOptions)] = None
+
   /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
   private lazy val aspenPool = Executors.newCachedThreadPool(AspenEnginePlugin.daemonThreads("aspen-node"))
 
@@ -51,9 +60,10 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
   override def getSettings: java.util.List[Setting[?]] =
     (AspenEnginePlugin.Enabled +: AspenNodeSettings.all).asJava
 
-  /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup)
-    * and starts connecting to Aspen in the background: an unreachable Aspen system fails only Aspen shards, until it is
-    * reachable
+  /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup),
+    * builds the node's block cache (`AspenNodeCache`: a memory size over the JVM's direct memory limit, or a disk tier
+    * that cannot be opened, fails startup) and starts connecting to Aspen in the background: an unreachable Aspen
+    * system fails only Aspen shards, until it is reachable
     */
   override def createComponents(client: Client, clusterService: ClusterService, threadPool: ThreadPool,
                                 resourceWatcherService: ResourceWatcherService, scriptService: ScriptService,
@@ -67,6 +77,9 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
       AspenNodeSettings.clientConfigPath(settings, environment.configDir)
       AspenNodeSettings.indexConfig(settings)
       val nodeId = nodeEnvironment.nodeId
+      nodeCache = Some((AspenNodeCache.build(settings, nodeEnvironment.nodeDataPaths()(0),
+        DiscoveryNode.isDataNode(settings), JvmInfo.jvmInfo().getMem.getDirectMemoryMax.getBytes),
+        AspenNodeSettings.prewarmOptions(settings)))
       given ExecutionContext = aspenContext
       val connection = AspenNodeConnection(
         () => newAspenNode(settings, environment, nodeId).getOrElse(throw new IllegalStateException(
@@ -118,11 +131,19 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
         // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
         // nothing reaches a pool other than the bootstrap pool
         network.startIoThread(client)
-        Some(new AspenNode(client, config, AspenNode.directoryOptions(nodeId), release)(using aspenContext))
+        Some(new AspenNode(client, config, nodeDirectoryOptions(nodeId), release)(using aspenContext))
       catch
         case e: Throwable =>
           release()
           throw e
+
+  /** The options of the node's shard directories: leases naming `nodeId`, the node's block cache (or
+    * `BlockCache.shared`) and its warming limits. Fails `IllegalStateException` before `createComponents` has built them
+    */
+  protected final def nodeDirectoryOptions(nodeId: String): DirectoryOptions =
+    val (cache, prewarm) = nodeCache.getOrElse(throw new IllegalStateException(
+      "the node's block cache is built by createComponents, on a node with aspen.client.config"))
+    AspenNode.directoryOptions(nodeId, cache.getOrElse(BlockCache.shared), prewarm)
 
   /** The node's `AspenNode`, for what needs the node's Aspen client off the cluster applier thread (index deletion):
     * `None` on a node without `aspen.client.config`; otherwise waits up to `aspenConnectWait` for the connection, and
@@ -151,9 +172,13 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
     java.util.List.of(new NamedXContentRegistry.Entry(classOf[Metadata.Custom], new ParseField(AspenDeletions.TYPE),
       (p: XContentParser) => AspenDeletions.fromXContent(p)))
 
-  /** Releases the node's Aspen client if it connected, best-effort: nothing depends on it (crash-only) */
+  /** Releases the node's Aspen client if it connected, then closes the node's own block cache (never
+    * `BlockCache.shared`), best-effort: nothing depends on either (crash-only; a dead process's disk tier lock is dropped
+    * by the OS)
+    */
   override def close(): Unit =
     aspenConnection.foreach(_.close())
+    nodeCache.flatMap(_._1).foreach(c => Try(c.close()))
 
   /** Makes `index.aspen.enabled` select the `aspen` store type, see `AspenStoreSettings` */
   override def getAdditionalIndexSettingProviders: java.util.Collection[IndexSettingProvider] =
