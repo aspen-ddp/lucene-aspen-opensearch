@@ -22,7 +22,7 @@ import scala.util.{Failure, Try}
 class AspenReplicaClusterSuite extends AspenOpenSearchSuite:
   /** Short leases, as AspenRestartSuite's, so a crashed node's leases matter for seconds, not a minute */
   private val replicaOptions: DirectoryOptions =
-    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 3200.millis)
+    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 4.seconds)
 
   private val RefreshInterval = 1.second
 

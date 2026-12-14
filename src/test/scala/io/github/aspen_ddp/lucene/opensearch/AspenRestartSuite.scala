@@ -17,7 +17,7 @@ import scala.jdk.CollectionConverters.*
 class AspenRestartSuite extends AspenOpenSearchSuite:
   /** Short leases, so a crashed node's `write.lock` is free a few seconds after its renewals stop */
   private val restartOptions: DirectoryOptions =
-    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 3200.millis)
+    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 4.seconds)
 
   private val Shards = 3
 

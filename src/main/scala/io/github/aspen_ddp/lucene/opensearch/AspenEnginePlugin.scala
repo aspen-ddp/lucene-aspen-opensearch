@@ -30,8 +30,8 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
-/** Supplies the Aspen translog and the `aspen` store type to indices with `index.aspen.enabled`. The engine is
-  * OpenSearch's own `InternalEngine`. See "`AspenEnginePlugin` and its setting" in
+/** Supplies the Aspen translog and the `aspen` store type to indices with `index.aspen.enabled`. Their engines come
+  * from `AspenEngineFactory`: `AspenPrimaryEngine` on a primary, `AspenReplicaEngine` on a read-only replica. See "`AspenEnginePlugin` and its setting" in
   * docs/superpowers/specs/2026-12-13-translog-provider-design.md and "Plugin shape" in
   * docs/superpowers/specs/2026-12-13-store-plugin-design.md
   */

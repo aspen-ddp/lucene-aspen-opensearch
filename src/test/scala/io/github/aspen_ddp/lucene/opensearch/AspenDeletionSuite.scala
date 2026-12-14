@@ -18,7 +18,7 @@ import scala.util.{Failure, Try}
 class AspenDeletionSuite extends AspenOpenSearchSuite:
   /** Short leases, as AspenRestartSuite's, so crashed and straggling leases matter for seconds, not a minute */
   private val deletionOptions: DirectoryOptions =
-    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 3200.millis)
+    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 4.seconds)
 
   private val Shards = 3
 

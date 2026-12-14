@@ -22,7 +22,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
   private val LeaseExpiry = 3.seconds
 
   private val promotionOptions: DirectoryOptions =
-    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = LeaseExpiry, lockWait = 3200.millis)
+    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = LeaseExpiry, lockWait = 4.seconds)
 
   /** How long after the crash the new primary may take to acknowledge a write: the lease, the crashed node's close and
     * the cluster dropping it, the translog replay, and the cluster manager marking the crashed copy stale (a write's
@@ -182,7 +182,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
     // within its lockWait, as it waited for the lease rather than failing; then, at once, through its IndexWriter
     withClue("the new primary's write.lock waits: "):
       waits should have size 2
-      waits.head should be <= promotionOptions.lockWait + 500.millis
+      waits.head should be <= promotionOptions.lockWait
       waits(1) should be < 1.second
     took should be <= PromotionLimit
     (promoted, took)

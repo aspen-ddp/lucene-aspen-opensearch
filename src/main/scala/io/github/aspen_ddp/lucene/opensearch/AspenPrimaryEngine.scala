@@ -103,8 +103,13 @@ final class AspenPrimaryEngine(config: EngineConfig,
         case e: WriterFenced =>
           retry = true
           failEngine("the NRT checkpoint publish was fenced: another writer took over the index", e)
+          // Deliberate: the refresh fails too, so its caller sees the fence. failEngine already logged the failure, and
+          // the caller may log it again; the double log is expected
           throw e
         case e: Exception =>
+          // A lost lease surfaces as WriterFenced (above), failing the engine; an IllegalStateException that the lock is
+          // "not held" arises only once the engine is closed, which the stopping guard above covers. Anything else here
+          // (an Aspen I/O failure) is transient: the next refresh publishes again
           retry = true
           logger.warn(s"Publishing the NRT checkpoint of ${shardId} failed; the next refresh publishes again", e)
 
