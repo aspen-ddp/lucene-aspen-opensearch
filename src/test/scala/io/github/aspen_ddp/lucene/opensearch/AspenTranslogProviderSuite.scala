@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenLog, AspenLogReader, DirectoryOptions, LogPosition}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenLog, AspenLogReader, DirectoryOptions, LockSuperseded, LogPosition}
 import org.apache.lucene.store.{ByteBuffersDirectory, LockObtainFailedException}
 import org.opensearch.index.translog.{Translog, TranslogCorruptedException}
 import org.opensearch.threadpool.{TestThreadPool, ThreadPool}
@@ -129,13 +129,14 @@ class AspenTranslogProviderSuite extends AspenOpenSearchSuite:
           val u = provider.createNewHistory(shard.context, 4, 1, null)
           def view = AspenLogReader.open(b, AspenTranslogProvider.LogName).map(r => (r.historyId, r.start, r.end))
           val before = view
+          a.setLockToken(1) // the same term as the history's: a higher one would take the lock from the dead writer
           a.obtainLock(AspenDirectory.WriteLock)
           a.stopLeaseRenewal()
-          assertThrows[LockObtainFailedException](provider.createNewHistory(shard.context, 8, 2, null))
+          assertThrows[LockObtainFailedException](provider.createNewHistory(shard.context, 8, 1, null))
           view shouldBe before
           provider.readLastSyncedGlobalCheckpoint(shard.context, u) shouldBe 4
           Thread.sleep(2000)
-          val u2 = provider.createNewHistory(shard.context, 8, 2, null)
+          val u2 = provider.createNewHistory(shard.context, 8, 1, null)
           assert(u2 != u)
           provider.readLastSyncedGlobalCheckpoint(shard.context, u2) shouldBe 8
     yield res
@@ -172,3 +173,18 @@ class AspenTranslogProviderSuite extends AspenOpenSearchSuite:
     finally
       shard.close()
       ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+
+  atest("createNewHistory at a lower term than the lock's fails LockSuperseded"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val high = open(index)
+        val low = open(index)
+        withShard(high, low): shard =>
+          provider.createNewHistory(shard.context, 5, 2, null)
+          val lowShard = ShardFixture(low, shard.threadPool)
+          try
+            intercept[LockSuperseded](provider.createNewHistory(lowShard.context, 5, 1, null))
+            assert(provider.createNewHistory(lowShard.context, 5, 2, null) != null)
+          finally lowShard.close()
+    yield res

@@ -1,11 +1,11 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, LogOptions, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, LockSuperseded, LogOptions, WriterFenced}
 import org.apache.lucene.index.Term
 import org.scalatest.Assertion
 import org.apache.lucene.search.TermQuery
 import org.apache.lucene.store.{AlreadyClosedException, LockObtainFailedException}
-import org.opensearch.index.engine.{Engine, InternalEngine}
+import org.opensearch.index.engine.{Engine, EngineCreationFailureException, InternalEngine}
 import org.opensearch.index.mapper.{IdFieldMapper, Uid}
 import org.opensearch.index.translog.Translog
 import org.opensearch.index.translog.listener.TranslogEventListener
@@ -309,3 +309,63 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
     found(engine, "after-takeover") shouldBe true
     maxSeqNo(engine) shouldBe 40
     engine.getPersistedLocalCheckpoint shouldBe 40
+
+  /** An engine at `oldTerm` on directory `a`, which keeps renewing its lease, indexes doc-0 to doc-9; then `body` runs
+    * with a fixture at `newTerm` on directory `b` (`lockWait` 10 s) over the same index, with its global checkpoint
+    * loaded, and the old side
+    */
+  private def withTerms(oldTerm: Long, newTerm: Long)(body: (Old, EngineFixture) => Unit): Future[Assertion] =
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val pool = new TestThreadPool("aspen-engine-crash")
+        val a = open(index)
+        val b = AspenDirectory.open(index, fast.copy(lockWait = 10.seconds))(using executionContext)
+        val oldFixture = EngineFixture(a, pool, Translog.Durability.REQUEST)
+        val newFixture = EngineFixture(b, pool, Translog.Durability.REQUEST)
+        oldFixture.primaryTerm.set(oldTerm)
+        newFixture.primaryTerm.set(newTerm)
+        try
+          oldFixture.bootstrap()
+          val failures = FailureRecorder()
+          val oldEngine = oldFixture.openEngine(failures)
+          try
+            (0 until 10).foreach(i => oldFixture.index(oldEngine, s"doc-$i"))
+            val uuid = oldEngine.translogManager().getTranslogUUID
+            newFixture.globalCheckpoint.set(
+              newFixture.provider.readLastSyncedGlobalCheckpoint(newFixture.shard.context, uuid))
+            body(Old(oldFixture, oldEngine, failures), newFixture)
+          finally Try(oldEngine.close())
+        finally
+          oldFixture.close()
+          newFixture.close()
+          ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+          Try(a.close())
+          Try(b.close())
+    yield succeed
+
+  atest("an engine at a higher term takes write.lock from a live engine at once, which is fenced"):
+    withTerms(1L, 2L): (old, newFixture) =>
+      val started = System.nanoTime()
+      val newEngine = newFixture.openEngine()
+      try
+        val took = (System.nanoTime() - started).nanos
+        // The design promises no wait for the lease or lockWait (10 s), not a speed
+        assert(took < 5.seconds, s"the new engine took $took to open")
+        (0 until 10).map(i => s"doc-$i").filterNot(found(newEngine, _)) shouldBe empty
+        val failure = intercept[Exception](old.fixture.index(old.engine, "zombie"))
+        assert(causes(failure).exists(_.isInstanceOf[WriterFenced]), s"not fenced: $failure")
+        newEngine.refresh("test")
+        found(newEngine, "zombie") shouldBe false
+        assert(!old.listener.failures.isEmpty, "the old engine was not failed")
+      finally newEngine.close()
+
+  atest("an engine at a lower term fails at once with EngineCreationFailureException"):
+    withTerms(2L, 1L): (old, newFixture) =>
+      val started = System.nanoTime()
+      val e = intercept[EngineCreationFailureException](newFixture.openEngine())
+      assert((System.nanoTime() - started).nanos < 5.seconds, "the lower term waited for the lock")
+      assert(causes(e).exists(_.isInstanceOf[LockSuperseded]), s"not LockSuperseded: $e")
+      old.fixture.index(old.engine, "after-refusal")
+      found(old.engine, "after-refusal") shouldBe true
+      assert(old.listener.failures.isEmpty, s"the old engine failed: ${old.listener.failures}")

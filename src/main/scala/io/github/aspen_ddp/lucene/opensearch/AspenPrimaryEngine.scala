@@ -25,11 +25,16 @@ import java.io.IOException
   *
   * Before `InternalEngine`'s constructor runs, the engine takes the shard's `write.lock` and releases it at once
   * (`AspenPrimaryEngine.fenceOtherWriters`). `InternalEngine` reads the last commit (its unsafe-commit trim, its
-  * checkpoint tracker) before its `IndexWriter` takes the lock, so a previous writer still holding the lock under a live
-  * lease (a crashed or partitioned primary, while a promoted replica waits for it) could commit and trim the translog
+  * checkpoint tracker) before its `IndexWriter` takes the lock, so a previous writer still holding the lock under a
+  * live lease (a crashed or partitioned primary) could commit and trim the translog
   * after that read, leaving the new engine with a stale checkpoint and a gap. Taking the lock first moves the fence:
   * the previous writer's revision is superseded for good (the release and the writer's own takeover only move it
-  * further), so it can no longer commit or append, and the commit read afterwards is the last one it made
+  * further), so it can no longer commit or append, and the commit read afterwards is the last one it made.
+  *
+  * The shard directory's lock token is the engine's primary term, so the takeover is ordered by it: a higher term takes
+  * the lock at once, fencing a live holder (a promotion does not wait for the old primary's lease); an equal term waits
+  * for the holder's lease as before (a relocation's aborted hand-off); a lower term, an engine built from a stale
+  * cluster state, fails `EngineCreationFailureException` at once
   *
   * @param translogEventListener told of translog events, as `InternalEngine`'s
   */
@@ -132,16 +137,21 @@ final class AspenPrimaryEngine(config: EngineConfig,
     super.failEngine(reason, failure)
 
 object AspenPrimaryEngine:
-  /** Takes the shard's `write.lock` through the store's directory (waiting for a live holder's lease up to the
-    * directory's `lockWait`) and releases it, so that every earlier holder is fenced; gives `config` back. Between the
-    * release and the `IndexWriter`'s own obtain only another writer of this shard could take the lock, and the writer
+  /** Sets the store directory's lock token to the engine's primary term, takes the shard's `write.lock` through it and
+    * releases it, so that every earlier holder is fenced; gives `config` back. A higher term than the fence's takes
+    * the lock at once, without waiting for a live holder's lease (the holder is fenced); an equal term waits for a live
+    * holder's lease up to the directory's `lockWait`, as a relocation's aborted hand-off does; a lower term is refused
+    * at once (`LockSuperseded`, or `IllegalArgumentException` from a directory that already used a higher term).
+    * Between the release and the `IndexWriter`'s own obtain only another writer of this shard could take the lock, and the writer
     * would then wait for it, or fail, as it does without this step. A failure to obtain the lock fails engine creation,
     * as `InternalEngine` fails it when its writer cannot obtain the lock
     */
   def fenceOtherWriters(config: EngineConfig): EngineConfig =
-    try config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
+    try
+      AspenTranslogProvider.aspenDirectoryOf(config.getStore).setLockToken(config.getPrimaryTermSupplier.getAsLong)
+      config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
     catch
-      case e: IOException =>
+      case e @ (_: IOException | _: IllegalArgumentException) =>
         throw new EngineCreationFailureException(config.getShardId,
           "could not take write.lock to fence the previous writer", e)
     config

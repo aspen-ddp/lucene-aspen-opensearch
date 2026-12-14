@@ -187,6 +187,7 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
       engine.beforePublish = () =>
         engine.beforePublish = () => ()
         dirA.stopLeaseRenewal()
+        b.setLockToken(fixture.primaryTerm.get) // an equal term: `b` takes the lock once the lease lapses
         val deadline = System.nanoTime() + 10.seconds.toNanos
         def take(): Unit =
           try b.obtainLock(AspenDirectory.WriteLock): Unit

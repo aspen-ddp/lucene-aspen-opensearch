@@ -22,8 +22,10 @@ final class AspenNode(val client: AspenClient, val config: IndexConfig, val opti
 
 object AspenNode:
   /** lucene-aspen's default directory options, with leases naming the node, and `write.lock` waited for until a crashed
-    * holder's lease could have expired (`leaseExpiry` plus one renewal interval), so a restarted node recovering its
-    * shards within that time does not use up OpenSearch's allocation retries
+    * holder's lease could have expired (`leaseExpiry` plus one renewal interval). Only takeovers at an equal primary
+    * term wait (the engine's lock token is its term, and a higher term takes the lock at once): an aborted relocation
+    * hand-off whose target died holding the lock. The wait is long enough that the source's reopening does not use up
+    * OpenSearch's allocation retries
     */
   def directoryOptions(nodeId: String): DirectoryOptions =
     val defaults = DirectoryOptions()
