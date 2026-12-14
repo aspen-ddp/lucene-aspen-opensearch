@@ -291,8 +291,18 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   in `obtainLock` instead of failing allocations until OpenSearch's retries (`index.allocation.max_retries`) run out.
 - **Remote data (implemented).** `AspenDirectoryFactory.isDataRemote` is true, through the fork's extension point
   (above), so the shard's state is persisted as `REMOTE` and a restarted node does not look for a local Lucene index.
+- **End-to-end tests (implemented: creating, indexing and searching).** `TestCluster` runs a few OpenSearch nodes
+  (`MockNode`s) in the test JVM over one in-memory Aspen system, which `TestAspenPlugin`'s `newAspenNode` finds through
+  a test-only node setting (`aspen.test.system`, an id in the `TestAspenSystems` registry); the node's
+  `aspen.client.config` is a dummy, as only its being set matters. OpenSearch's `InternalTestCluster` is not used: it
+  needs OpenSearch's randomized runner (see `EngineFixture`). The runner's jar, and Lucene's test framework, which needs
+  it, are left off the test classpath: with the runner's jar present, OpenSearch's `Randomness` takes its randomness
+  from the runner's context and fails on every node thread, as none runs under the runner. `AspenClusterSuite` checks
+  that an `index.aspen.enabled` index gets the `aspen` store type, an Aspen index per shard and no local Lucene files,
+  that its documents are found by search and get, and that other indices are unaffected.
 - **Planned:** deleting a shard's Aspen index with its OpenSearch index (by the elected cluster manager), placing Aspen
-  shards only on nodes with a client (an allocation decider), and the end-to-end tests on a test cluster.
+  shards only on nodes with a client (an allocation decider), and the cluster tests of relocation, restarts and
+  deletion.
 
 ## Copy-free replicas and promotion (planned)
 

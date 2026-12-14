@@ -1,0 +1,230 @@
+package io.github.aspen_ddp.lucene.opensearch
+
+import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
+import org.opensearch.cluster.ClusterState
+import org.opensearch.cluster.health.ClusterHealthStatus
+import org.opensearch.cluster.service.ClusterService
+import org.opensearch.common.settings.Settings
+import org.opensearch.common.unit.TimeValue
+import org.opensearch.core.index.shard.ShardId
+import org.opensearch.node.MockNode
+import org.opensearch.plugins.Plugin
+import org.opensearch.test.MockHttpTransport
+import org.opensearch.transport.client.Client
+import org.opensearch.transport.nio.MockNioTransportPlugin
+
+import java.net.{InetAddress, ServerSocket}
+import java.nio.file.{Files, Path}
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
+
+/** A cluster of OpenSearch nodes in this JVM, over the in-memory Aspen system registered in `TestAspenSystems` as
+  * `systemId`. `OpenSearchIntegTestCase`'s `InternalTestCluster` cannot run outside OpenSearch's randomized runner (see
+  * `EngineFixture`), so this starts `MockNode`s itself. Every node is cluster-manager-eligible and a data node, with
+  * the plugins `TestAspenPlugin`, `MockNioTransportPlugin` and `MockHttpTransport.TestPlugin` (no HTTP server). Each
+  * node has a fixed transport port, chosen free at construction and kept across restarts, so `discovery.seed_hosts`
+  * lists every node's address. Node `i` is named `node-<i>`, its home is `baseDir/node-<i>` and its data path
+  * `baseDir/node-<i>/data`, so a restarted node keeps its name, node id and data.
+  *
+  * OpenSearch's randomized runner is left off the test classpath (see `build.sbt`): with it there, OpenSearch's
+  * `Randomness` fails on every node thread. `log4j2-test.properties` drops the few warnings every node start logs.
+  *
+  * The constructor starts all nodes and waits until they form a cluster. The calls block: in an `AspenOpenSearchSuite`
+  * they run inside `blockingly`, and `close` too, before the test's in-memory system is shut down
+  *
+  * @param settings added to every node's settings, last
+  */
+final class TestCluster(systemId: String, dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY)
+    extends AutoCloseable:
+  require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
+
+  private val clusterName = s"aspen-test-${UUID.randomUUID()}"
+  private val ports: IndexedSeq[Int] = TestCluster.freePorts(dataNodes)
+  private val nodes: Array[Option[MockNode]] = Array.fill(dataNodes)(None)
+
+  try
+    TestCluster.inParallel((0 until dataNodes).map(i => () => startNode(i, bootstrap = i == 0)))
+    waitForNodes()
+  catch
+    case e: Throwable =>
+      Try(close())
+      throw e
+
+  def nodeName(i: Int): String = s"node-$i"
+
+  /** Node `i`, which must be running */
+  def node(i: Int): MockNode = nodes(i).getOrElse(throw new IllegalStateException(s"${nodeName(i)} is not running"))
+
+  def isRunning(i: Int): Boolean = nodes(i).nonEmpty
+
+  /** The indices of the running nodes */
+  def running: Seq[Int] = (0 until dataNodes).filter(isRunning)
+
+  /** A client of node `i`, which must be running */
+  def client(i: Int = 0): Client = node(i).client()
+
+  /** Node `i`'s node id (persisted in its data path, so kept across restarts) */
+  def nodeId(i: Int): String = clusterService(i).localNode.getId
+
+  /** The cluster state, as the elected cluster manager has it */
+  def state: ClusterState = client(running.head).admin().cluster().prepareState().get().getState
+
+  /** Waits until `index` is green, failing after `timeout` */
+  def waitForGreen(index: String, timeout: FiniteDuration = TestCluster.Timeout): Unit =
+    waitForStatus(index, ClusterHealthStatus.GREEN, timeout)
+
+  /** Waits until `index` has at least `status`, failing after `timeout` */
+  def waitForStatus(index: String, status: ClusterHealthStatus, timeout: FiniteDuration = TestCluster.Timeout): Unit =
+    val health = client(running.head).admin().cluster().prepareHealth(index)
+      .setWaitForStatus(status)
+      .setWaitForEvents(org.opensearch.common.Priority.LANGUID)
+      .setTimeout(TimeValue.timeValueMillis(timeout.toMillis))
+      .get()
+    if health.isTimedOut then
+      throw new AssertionError(s"$index did not reach $status within $timeout: it is ${health.getStatus}, " +
+        s"${health.getUnassignedShards} unassigned, ${health.getInitializingShards} initializing")
+
+  /** Closes node `i` cleanly and, with `await`, waits until the rest of the cluster has dropped it. Without `await`
+    * for a stop that may leave no majority of the voting configuration (OpenSearch keeps an odd number of voters, so
+    * a two-node cluster has one), as then no cluster manager is elected until the node is back
+    */
+  def stopNode(i: Int, await: Boolean = true): Unit =
+    val n = node(i)
+    nodes(i) = None
+    TestCluster.closeNode(n)
+    if await && running.nonEmpty then
+      waitForNodes()
+
+  /** Starts node `i` again, with its name, port and data path, and waits until it has joined the cluster */
+  def startNode(i: Int): Unit =
+    require(!isRunning(i), s"${nodeName(i)} is already running")
+    startNode(i, bootstrap = false)
+    waitForNodes()
+
+  /** The index of the node holding `index`'s primary of `shard` */
+  def nodeOf(index: String, shard: Int): Int =
+    val id = state.routingTable.index(index).shard(shard).primaryShard.currentNodeId
+    running.find(nodeId(_) == id).getOrElse(throw new AssertionError(s"$index[$shard] is on no running node ($id)"))
+
+  /** The index of the elected cluster manager */
+  def clusterManager: Int =
+    val id = state.nodes.getClusterManagerNodeId
+    running.find(nodeId(_) == id).getOrElse(throw new AssertionError(s"No running node is cluster manager ($id)"))
+
+  /** `index`'s UUID */
+  def indexUUID(index: String): String = state.metadata.index(index).getIndexUUID
+
+  /** The local paths node `i` keeps for `index`'s `shard` (each holds the shard's `index/` and `translog/` dirs) */
+  def shardPaths(i: Int, index: String, shard: Int): Seq[Path] =
+    val shardId = new ShardId(state.metadata.index(index).getIndex, shard)
+    node(i).getNodeEnvironment.availableShardPaths(shardId).toSeq
+
+  /** Closes every running node. `baseDir` and the Aspen system's registration are the caller's (`withCluster`'s) */
+  override def close(): Unit =
+    val open = running.map: i =>
+      val n = nodes(i).get
+      nodes(i) = None
+      n
+    TestCluster.inParallel(open.map(n => () => TestCluster.closeNode(n)))
+
+  private def clusterService(i: Int): ClusterService = node(i).injector().getInstance(classOf[ClusterService])
+
+  /** Node `i`'s settings. `bootstrap`: it bootstraps the cluster, its first voting configuration being all nodes. As
+    * `InternalTestCluster` does, only one node has `cluster.initial_cluster_manager_nodes`, so the first election has a
+    * single candidate (several candidates starting together collide, each warning that its publication failed)
+    */
+  private def nodeSettings(i: Int, bootstrap: Boolean): Settings =
+    val config = TestAspenSystems.get(systemId).config
+    val home = baseDir.resolve(nodeName(i))
+    Settings.builder()
+      .put("cluster.name", clusterName)
+      .put("node.name", nodeName(i))
+      .put("path.home", home.toString)
+      .put("path.data", home.resolve("data").toString)
+      .put("network.host", TestCluster.Host)
+      .put("transport.port", ports(i))
+      .put("transport.type", MockNioTransportPlugin.MOCK_NIO_TRANSPORT_NAME)
+      .putList("discovery.seed_hosts", ports.map(p => s"${TestCluster.Host}:$p")*)
+      .putList("cluster.initial_cluster_manager_nodes",
+        (if bootstrap then (0 until dataNodes).map(nodeName) else Seq.empty).asJava)
+      .put("discovery.find_peers_interval", "100ms")
+      .put("cluster.routing.allocation.disk.threshold_enabled", false)
+      .put("indices.store.delete.shard.timeout", "1s")
+      // Any non-empty value: TestAspenPlugin ignores it, but AspenEnginePlugin connects only when it is set
+      .put(AspenNodeSettings.ClientConfig.getKey, "in-memory")
+      .put(AspenNodeSettings.MetadataAllocator.getKey, TestCluster.allocatorSetting(config.metadataAllocator))
+      .put(AspenNodeSettings.ContentAllocator.getKey, TestCluster.allocatorSetting(config.contentAllocator))
+      .put(AspenNodeSettings.ChunkSize.getKey, s"${config.chunkSize}b")
+      .put(TestAspenPlugin.SystemSetting.getKey, systemId)
+      .put(settings)
+      .build()
+
+  private def startNode(i: Int, bootstrap: Boolean): Unit =
+    Files.createDirectories(baseDir.resolve(nodeName(i)))
+    val n = new MockNode(nodeSettings(i, bootstrap), TestCluster.Plugins)
+    try
+      n.start()
+    catch
+      case e: Throwable =>
+        Try(n.close())
+        throw e
+    synchronized:
+      nodes(i) = Some(n)
+
+  /** Waits until every running node is in the cluster, with an elected cluster manager */
+  private def waitForNodes(): Unit =
+    val expected = running.size
+    val health = client(running.head).admin().cluster().prepareHealth()
+      .setWaitForNodes(expected.toString)
+      .setWaitForEvents(org.opensearch.common.Priority.LANGUID)
+      .setTimeout(TimeValue.timeValueMillis(TestCluster.Timeout.toMillis))
+      .get()
+    if health.isTimedOut then
+      throw new AssertionError(s"The cluster did not reach $expected nodes within ${TestCluster.Timeout}: it has " +
+        s"${health.getNumberOfNodes}")
+
+object TestCluster:
+  /** How long the cluster waits for nodes and health by default */
+  val Timeout: FiniteDuration = 30.seconds
+
+  private val Host = "127.0.0.1"
+
+  private val Plugins: java.util.List[Class[? <: Plugin]] = java.util.List.of(classOf[TestAspenPlugin],
+    classOf[MockNioTransportPlugin], classOf[MockHttpTransport.TestPlugin])
+
+  /** `ObjectAllocatorId` as `AspenNodeSettings.parseAllocator` reads it */
+  def allocatorSetting(id: ObjectAllocatorId): String = id match
+    case PoolObjectAllocatorId(pool) => s"pool:${pool.uuid}"
+    case GroupObjectAllocatorId(group) => s"group:${group.uuid}"
+
+  /** Ports free now, all distinct: the sockets stay open until all are chosen */
+  private def freePorts(n: Int): IndexedSeq[Int] =
+    val sockets = (0 until n).map(_ => new ServerSocket(0, 1, InetAddress.getByName(Host)))
+    try sockets.map(_.getLocalPort)
+    finally sockets.foreach(s => Try(s.close()))
+
+  private def closeNode(n: MockNode): Unit =
+    n.close()
+    if !n.awaitClose(Timeout.toSeconds, TimeUnit.SECONDS) then
+      throw new AssertionError(s"${n.settings().get("node.name")} did not close within $Timeout")
+
+  /** Runs `tasks` in parallel threads (a node's start blocks until it joins a cluster, which needs the others),
+    * rethrowing the first failure, with the others suppressed
+    */
+  private def inParallel(tasks: Seq[() => Unit]): Unit =
+    val failures = java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val threads = tasks.zipWithIndex.map: (task, i) =>
+      val run: Runnable = () =>
+        try task()
+        catch case e: Throwable => failures.add(e)
+      val t = new Thread(run, s"test-cluster-$i")
+      t.start()
+      t
+    threads.foreach(_.join())
+    if !failures.isEmpty then
+      val first = failures.poll()
+      failures.forEach(first.addSuppressed)
+      throw first

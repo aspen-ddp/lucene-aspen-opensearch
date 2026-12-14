@@ -22,7 +22,13 @@ lazy val root = (project in file(".")).
       // The test part has the fixtures that run a whole Aspen system in memory (IntegrationTestSuite)
       "io.github.aspen-ddp" %% "aspen"      % aspenVersion % "test->test",
       "org.opensearch"      %  "opensearch" % openSearchVersion % Provided,
-      "org.opensearch.test" %  "framework"  % openSearchVersion % Test,
+      // Without the randomized runner, which these tests cannot use (see EngineFixture): when its jar is on the
+      // classpath, OpenSearch's Randomness takes every random source from the runner's context, and fails on any
+      // thread outside it, as an in-process cluster's are (TestCluster). Lucene's test framework goes too: it needs
+      // the runner, and its codecs, registered through SPI, would then fail to load in every Lucene index
+      ("org.opensearch.test" %  "framework"  % openSearchVersion % Test)
+        .exclude("com.carrotsearch.randomizedtesting", "randomizedtesting-runner")
+        .exclude("org.apache.lucene", "lucene-test-framework"),
       // OpenSearch's engine logs through log4j-core (OpenSearch's version);
       // src/test/resources/log4j2-test.properties keeps test output to warnings
       "org.apache.logging.log4j" % "log4j-core" % "2.25.5" % Test,
