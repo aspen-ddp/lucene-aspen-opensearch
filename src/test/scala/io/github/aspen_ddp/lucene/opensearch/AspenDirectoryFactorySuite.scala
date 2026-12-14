@@ -121,6 +121,9 @@ class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
       factory(None).newFSDirectory(Path.of("/nonexistent"), NativeFSLockFactory.INSTANCE, indexSettings("u3"))
     e.getMessage should include(AspenStoreSettings.StoreType)
 
+  test("isStoreShared is true"):
+    assert(factory(None).isStoreShared(indexSettings("u5")))
+
   test("isDataRemote is true"):
     assert(factory(None).isDataRemote(indexSettings("u4")))
 

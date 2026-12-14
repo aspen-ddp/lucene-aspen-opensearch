@@ -21,12 +21,39 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
   test("the provider adds store type aspen when enabled and no type is given"):
     val r = provided(settings(true, None))
     assert(r.get("index.store.type") == "aspen")
-    assert(r.size == 1)
+    assert(r.get("index.replication.type") == "SHARED_STORE")
+    assert(r.size == 2)
 
   test("the provider adds nothing when disabled or when a type is given"):
     assert(provided(settings(false, None)).isEmpty)
-    assert(provided(settings(true, Some("niofs"))).isEmpty)
-    assert(provided(settings(true, Some("aspen"))).isEmpty)
+    assert(!provided(settings(true, Some("niofs"))).hasValue("index.store.type"))
+    assert(!provided(settings(true, Some("aspen"))).hasValue("index.store.type"))
+
+  test("the provider accepts an explicit SHARED_STORE and adds only the store type"):
+    val r = provided(Settings.builder().put(settings(true, None)).put("index.replication.type", "SHARED_STORE").build())
+    assert(r.get("index.store.type") == "aspen")
+    assert(!r.hasValue("index.replication.type"))
+
+  test("the provider refuses an explicit replication type other than SHARED_STORE"):
+    for t <- Seq("DOCUMENT", "SEGMENT") do
+      val e = intercept[IllegalArgumentException]:
+        provided(Settings.builder().put(settings(true, None)).put("index.replication.type", t).build())
+      assert(e.getMessage == s"index.aspen.enabled requires index.replication.type = SHARED_STORE (or unset), not $t")
+
+  test("check refuses enabled with another replication type, with the reindex message"):
+    val doc = Settings.builder().put(settings(true, Some("aspen"))).put("index.replication.type", "DOCUMENT").build()
+    val e = intercept[IllegalArgumentException](AspenStoreSettings.check(doc))
+    assert(e.getMessage == "index.aspen.enabled requires index.replication.type = SHARED_STORE; indices created " +
+      "before copy-free replicas must be reindexed")
+
+  test("check refuses SHARED_STORE without enabled"):
+    val s = Settings.builder().put(settings(false, None)).put("index.replication.type", "SHARED_STORE").build()
+    val e = intercept[IllegalArgumentException](AspenStoreSettings.check(s))
+    assert(e.getMessage == AspenStoreSettings.SharedStoreWithoutEnabledMessage)
+
+  test("check accepts enabled with SHARED_STORE"):
+    AspenStoreSettings.check(Settings.builder().put(settings(true, Some("aspen")))
+      .put("index.replication.type", "SHARED_STORE").build())
 
   test("check accepts the consistent combinations"):
     AspenStoreSettings.check(settings(true, Some("aspen")))

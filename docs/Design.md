@@ -141,16 +141,20 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
 - The engine is OpenSearch's own `InternalEngine`. `AspenEnginePlugin` returns an `AspenTranslogProvider` when the final
   index setting enabling Aspen is set; the provider creates an `AspenTranslogManager` for the shard's `AspenDirectory`,
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
-  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until item 1,
-  the plugin refuses replicas and resize for these indices.
+  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until item 1
+  lands, the plugin refuses resize for these indices (replicas are accepted by the settings, see below, but a replica
+  engine does not exist yet).
 - `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and `Final`: an index
   never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an `AspenTranslogProvider` when
-  it is true. Until item 1 lifts them, two refusals apply, at different places. The setting's own validator, run
-  on the request's settings, refuses `index.number_of_replicas` above 0 (`index.aspen.enabled requires
-  index.number_of_replicas = 0: replicas of Aspen indices are not supported yet`); OpenSearch's default is 1, so an
-  index created without an explicit `index.number_of_replicas: 0` is refused too. It also refuses an enabled
-  `index.auto_expand_replicas` (any value but `false`, since auto-expansion raises the replica count in cluster state
-  without running validators). The shrink, split and clone refusal is in `onIndexModule`: `index.resize.source.uuid` is
+  it is true, and `getEngineFactory` returns an `AspenEngineFactory` for such indices (any other index keeps the
+  default). Copy-free replicas are still being built, so the setting no longer refuses replicas: `index.number_of_replicas`
+  above 0 and `index.auto_expand_replicas` pass its validator. `AspenEngineFactory` is a stage on the way: OpenSearch
+  refuses a `SHARED_STORE` index when no plugin supplies an engine factory, so the factory returns an `InternalEngine`
+  for a primary, refuses a read-only replica (`read-only replicas of Aspen indices are not available yet`), and
+  refuses an Aspen index whose replication type is not `SHARED_STORE` (`index.aspen.enabled requires
+  index.replication.type = SHARED_STORE; indices created before copy-free replicas must be reindexed`). The publishing
+  engine and the replica engine replace it in later tasks. The shrink, split and clone refusal is in `onIndexModule`:
+  `index.resize.source.uuid` is
   added to the target's settings after the request's settings are validated, so no validator sees it, but
   `MetadataCreateIndexService` creates a temporary `IndexService` from the final settings before it publishes the index
   and `IndicesService` calls `onIndexModule` for it, so the resize request fails with `an index.aspen.enabled index
@@ -321,6 +325,13 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
   validation (legacy, component and composable templates) builds a temporary index from the template's settings alone,
   without the providers, so a template may enable Aspen without naming the store type, and the provider fills it in
   when an index is created from it.
+  Copy-free replicas (still being built): the provider also adds `index.replication.type: SHARED_STORE` to a new Aspen
+  index that names no replication type, and refuses an explicit other one (`index.aspen.enabled requires
+  index.replication.type = SHARED_STORE (or unset), not <type>`); `onIndexModule` refuses an enabled index with another
+  type (the reindex message above: an index created before copy-free replicas) and `SHARED_STORE` without
+  `index.aspen.enabled`. `AspenDirectoryFactory.isStoreShared` is true, which OpenSearch's `IndexModule` requires for
+  `SHARED_STORE` (and the reverse). The fork's `MetadataCreateIndexService.updateReplicationStrategy` keeps a
+  `SHARED_STORE` the provider added, so the cluster default `cluster.indices.replication.strategy` does not replace it.
 - **Node settings (implemented).** All node-scoped, not dynamic (`AspenNodeSettings`):
   - `aspen.client.config`: path of an Aspen client config file, as Aspen's command-line client takes, under the
     node's config directory: relative paths resolve against it, and a path outside it (absolute, or escaping it with

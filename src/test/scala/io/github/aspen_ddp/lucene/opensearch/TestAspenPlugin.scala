@@ -49,6 +49,8 @@ class TestAspenPlugin extends AspenEnginePlugin:
         factory.newFSDirectory(location, lockFactory, indexSettings)
 
       override def isDataRemote(indexSettings: IndexSettings): Boolean = factory.isDataRemote(indexSettings)
+
+      override def isStoreShared(indexSettings: IndexSettings): Boolean = factory.isStoreShared(indexSettings)
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenStoreSettings.StoreType, tracking)
 
   override protected def aspenRetryFloor: FiniteDuration = 200.millis

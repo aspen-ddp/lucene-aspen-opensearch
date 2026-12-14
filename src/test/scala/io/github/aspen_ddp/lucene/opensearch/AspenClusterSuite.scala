@@ -78,6 +78,15 @@ class AspenClusterSuite extends AspenOpenSearchSuite:
           storeType(cluster, index) shouldBe AspenStoreSettings.StoreType
       succeed
 
+  atest("an Aspen index gets SHARED_STORE whatever the cluster's default replication strategy"):
+    withCluster(1, settings = Settings.builder().put("cluster.indices.replication.strategy", "SEGMENT").build()): cluster =>
+      create(cluster, "aspen", Settings.builder().put(aspenIndex).put("index.number_of_shards", 1).build())
+      val s = cluster.client().admin().indices().prepareGetSettings("aspen").get()
+      s.getSetting("aspen", "index.replication.type") shouldBe "SHARED_STORE"
+      create(cluster, "plain", Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0).build())
+      cluster.client().admin().indices().prepareGetSettings("plain").get()
+        .getSetting("plain", "index.replication.type") shouldBe "SEGMENT"
+
   atest("documents indexed into an Aspen index are found by search and get after a refresh"):
     withCluster(3): cluster =>
       create(cluster, "docs", aspenIndex)

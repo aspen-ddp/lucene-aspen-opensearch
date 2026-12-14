@@ -60,6 +60,9 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
   /** Shards of the `aspen` store type keep no data on the node's disk */
   override def isDataRemote(indexSettings: IndexSettings): Boolean = true
 
+  /** Every copy of an Aspen shard is the same Aspen index: replicas read the primary's in place */
+  override def isStoreShared(indexSettings: IndexSettings): Boolean = true
+
 object AspenDirectoryFactory:
   /** How long a shard waits on the cluster applier thread for the node's connection to Aspen */
   val ConnectWait: FiniteDuration = 2.seconds
