@@ -3,12 +3,13 @@ package io.github.aspen_ddp.lucene.opensearch
 import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, PoolObjectAllocatorId}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.lucene.IndexConfig
+import io.github.aspen_ddp.lucene.{IndexConfig, PrewarmOptions}
 import org.opensearch.common.settings.Settings
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.nio.file.Path
 import java.util.UUID
+import scala.concurrent.duration.*
 
 class AspenNodeSettingsSuite extends AnyFunSuite:
   private val uuid = UUID.randomUUID()
@@ -27,9 +28,32 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
   test("the settings are node-scoped with their documented keys and defaults"):
     assert(AspenNodeSettings.all.forall(_.hasNodeScope))
     assert(AspenNodeSettings.all.map(_.getKey) == Seq("aspen.client.config", "aspen.index.metadata_allocator",
-      "aspen.index.content_allocator", "aspen.index.chunk_size"))
+      "aspen.index.content_allocator", "aspen.index.chunk_size", "aspen.cache.memory_size", "aspen.cache.disk_size",
+      "aspen.prewarm.max_bytes", "aspen.prewarm.timeout"))
     assert(AspenNodeSettings.ClientConfig.get(Settings.EMPTY) == "")
     assert(AspenNodeSettings.ChunkSize.get(Settings.EMPTY).getBytes == IndexConfig.DefaultChunkSize)
+    assert(AspenNodeSettings.CacheMemorySize.get(Settings.EMPTY).getBytes == 256L * 1024 * 1024)
+    assert(AspenNodeSettings.CacheDiskSize.get(Settings.EMPTY).getBytes == 0L)
+    assert(AspenNodeSettings.PrewarmMaxBytes.get(Settings.EMPTY).getBytes == 64L * 1024 * 1024)
+    assert(AspenNodeSettings.PrewarmTimeout.get(Settings.EMPTY).millis == 5000L)
+
+  test("the cache memory size must be positive"):
+    val s = Settings.builder().put("aspen.cache.memory_size", "0b").build()
+    intercept[IllegalArgumentException](AspenNodeSettings.CacheMemorySize.get(s))
+
+  test("negative disk size and prewarm limits are refused"):
+    for (key, setting) <- Seq("aspen.cache.disk_size" -> AspenNodeSettings.CacheDiskSize,
+        "aspen.prewarm.max_bytes" -> AspenNodeSettings.PrewarmMaxBytes,
+        "aspen.prewarm.timeout" -> AspenNodeSettings.PrewarmTimeout) do
+      val s = Settings.builder().put(key, "-1").build()
+      intercept[IllegalArgumentException](setting.get(s))
+
+  test("prewarmOptions reads the limits"):
+    val s = Settings.builder().put("aspen.prewarm.max_bytes", "1mb").put("aspen.prewarm.timeout", "2s").build()
+    assert(AspenNodeSettings.prewarmOptions(s) == PrewarmOptions(1024 * 1024, 2.seconds))
+    assert(AspenNodeSettings.prewarmOptions(Settings.EMPTY) == PrewarmOptions())
+    val off = Settings.builder().put("aspen.prewarm.max_bytes", "0b").build()
+    assert(!AspenNodeSettings.prewarmOptions(off).enabled)
 
   test("indexConfig builds the shard indexes' configuration from the settings"):
     val s = Settings.builder()

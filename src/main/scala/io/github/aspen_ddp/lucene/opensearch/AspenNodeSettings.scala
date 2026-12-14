@@ -3,12 +3,14 @@ package io.github.aspen_ddp.lucene.opensearch
 import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.lucene.IndexConfig
+import io.github.aspen_ddp.lucene.{BlockCache, IndexConfig, PrewarmOptions}
+import org.opensearch.common.unit.TimeValue
 import org.opensearch.common.settings.{Setting, Settings}
 import org.opensearch.core.common.unit.{ByteSizeUnit, ByteSizeValue}
 
 import java.nio.file.Path
 import java.util.UUID
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /** The node settings of the store plugin: the node's Aspen client, and where new shard indexes are created. Every node
@@ -37,7 +39,42 @@ object AspenNodeSettings:
     new ByteSizeValue(8, ByteSizeUnit.MB), new ByteSizeValue(1, ByteSizeUnit.BYTES),
     new ByteSizeValue(Int.MaxValue.toLong, ByteSizeUnit.BYTES), Setting.Property.NodeScope)
 
-  def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize)
+  /** The off-heap memory tier of the node's block cache (`BlockCache`'s `maxBytes`), 256mb
+    * (`BlockCache.DefaultMaxBytes`) unless set. Set with neither cache setting, the node keeps lucene-aspen's
+    * JVM-wide `BlockCache.shared`; either set gives the node its own cache (`AspenNodeCache`). Must be positive, and
+    * within the JVM's direct memory limit
+    */
+  val CacheMemorySize: Setting[ByteSizeValue] = Setting.byteSizeSetting("aspen.cache.memory_size",
+    new ByteSizeValue(BlockCache.DefaultMaxBytes, ByteSizeUnit.BYTES), new ByteSizeValue(1, ByteSizeUnit.BYTES),
+    new ByteSizeValue(Long.MaxValue, ByteSizeUnit.BYTES), Setting.Property.NodeScope)
+
+  /** The bound of the block cache's disk tier (`DiskCacheOptions.maxBytes`), under the node's first data path, on
+    * data nodes only. `0b`, the default: no disk tier
+    */
+  val CacheDiskSize: Setting[ByteSizeValue] = Setting.byteSizeSetting("aspen.cache.disk_size",
+    new ByteSizeValue(0, ByteSizeUnit.BYTES), new ByteSizeValue(0, ByteSizeUnit.BYTES),
+    new ByteSizeValue(Long.MaxValue, ByteSizeUnit.BYTES), Setting.Property.NodeScope)
+
+  private val DefaultPrewarm = PrewarmOptions()
+
+  /** The most bytes one warm of a reader's new segments loads (`PrewarmOptions.maxBytes`), on primaries and replicas;
+    * 64mb unless set. `0b` disables warming
+    */
+  val PrewarmMaxBytes: Setting[ByteSizeValue] = Setting.byteSizeSetting("aspen.prewarm.max_bytes",
+    new ByteSizeValue(DefaultPrewarm.maxBytes, ByteSizeUnit.BYTES), new ByteSizeValue(0, ByteSizeUnit.BYTES),
+    new ByteSizeValue(Long.MaxValue, ByteSizeUnit.BYTES), Setting.Property.NodeScope)
+
+  /** How long one warm may hold up showing a reader (`PrewarmOptions.timeout`); 5s unless set. `0s` disables warming */
+  val PrewarmTimeout: Setting[TimeValue] = Setting.timeSetting("aspen.prewarm.timeout",
+    TimeValue.timeValueMillis(DefaultPrewarm.timeout.toMillis), TimeValue.ZERO, Setting.Property.NodeScope)
+
+  def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize, CacheMemorySize,
+    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout)
+
+  /** The warming limits of the node's shard directories; the extensions are lucene-aspen's default list */
+  def prewarmOptions(settings: Settings): PrewarmOptions =
+    DefaultPrewarm.copy(maxBytes = PrewarmMaxBytes.get(settings).getBytes,
+      timeout = PrewarmTimeout.get(settings).millis.millis)
 
   /** Parses `pool:<uuid>` or `group:<uuid>`; anything else is an `IllegalArgumentException` naming `key` */
   def parseAllocator(key: String, value: String): ObjectAllocatorId =
