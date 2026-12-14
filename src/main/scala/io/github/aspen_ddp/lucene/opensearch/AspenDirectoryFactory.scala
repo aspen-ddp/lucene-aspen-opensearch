@@ -15,7 +15,8 @@ import scala.concurrent.{Await, ExecutionContext, Future}
   * Whether the shard is new or restarting is OpenSearch's recovery's call, not this one's. See "Shard to Aspen index" in
   * docs/superpowers/specs/2026-12-13-store-plugin-design.md
   *
-  * @param node the node's Aspen client and options; `None` on a node without `aspen.client.config`
+  * @param node the node's Aspen client and options (`AspenEnginePlugin.aspenNode`): `None` on a node without
+  *             `aspen.client.config`, and an `IOException` while the node cannot reach Aspen, which fails the shard
   */
 final class AspenDirectoryFactory(node: () => Option[AspenNode]) extends IndexStorePlugin.DirectoryFactory:
 

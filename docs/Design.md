@@ -257,18 +257,26 @@ Relocation and restarts reopen the index and replay the translog instead of copy
     resolve against the node's config directory. Empty (the default): the node has no Aspen client.
   - `aspen.index.metadata_allocator`, `aspen.index.content_allocator`: the allocators new shard indexes are created
     on, as `pool:<uuid>` or `group:<uuid>`. Required when `aspen.client.config` is set: a missing or malformed value
-    fails node startup, naming the setting.
+    fails node startup, naming the setting (an unreachable Aspen system does not: see below).
   - `aspen.index.chunk_size`: new shard indexes' chunk size, default `8mb` (`IndexConfig`'s default).
 
   Operational requirement: every node that may host Aspen shards, or be elected cluster manager, needs these settings,
   with the same allocators.
-- **One client per node (implemented).** `createComponents` opens the client once, if `aspen.client.config` is set,
-  as Aspen's command-line client does (`ClientSession.open` then `ClientSession.createAspenClient`: it fetches the
-  bootstrap config, so node startup fails if Aspen cannot be reached then). It is held in an `AspenNode` with the shard
-  index configuration, the directory options and a dedicated pool of daemon threads (a cached pool, as lucene-aspen's
-  blocking calls must not starve the context their callbacks need) that is the directories' `ExecutionContext`.
-  Crash-only: `Plugin.close` releases the client, its network and the pool best-effort, and nothing depends on it.
-  `newAspenNode` is the overridable factory method tests replace to use an in-memory Aspen system's client.
+- **One client per node (implemented).** `createComponents` validates the node settings (a malformed allocator or
+  chunk size fails node startup: that is configuration) and, if `aspen.client.config` is set, starts connecting in the
+  background, never blocking startup. The connection is one shared, memoized attempt (`AspenNodeConnection`) to open
+  the client as Aspen's command-line client does (`ClientSession.open` then `ClientSession.createAspenClient`, which
+  fetches the bootstrap config). An Aspen system that is unreachable while the cluster starts therefore keeps only
+  Aspen shards down, not the nodes (cluster managers included) nor other indices: a failed attempt is logged at warn
+  with its cause, and replaced by a new attempt on the next demand, no sooner than 5 s after the failure. A shard
+  waits up to 30 s for an attempt in progress, then fails with an `IOException` saying the node cannot reach the Aspen
+  system of `aspen.client.config` and the last cause; OpenSearch's allocation retries try it again. The connected
+  client is held in an `AspenNode` with the shard index configuration, the directory options and the plugin's pool of
+  daemon threads (a cached pool, as lucene-aspen's blocking calls must not starve the context their callbacks need),
+  which runs the attempts and is the directories' `ExecutionContext`. `AspenEnginePlugin.aspenNode()` is the one
+  accessor, for shards and later for index deletion. Crash-only: `Plugin.close` releases the client and its network
+  if they connected, best-effort, and nothing depends on it. `newAspenNode` is the overridable factory method tests
+  replace to use an in-memory Aspen system's client.
 - **Shard to Aspen index (implemented).** Each shard's Aspen index is named `opensearch/<index UUID>/<shard number>`
   in lucene-aspen's registry namespace; an index UUID is never reused, so names never collide across an index's
   lifetime or across clusters sharing an Aspen system. `newDirectory` opens the index, creates it on `NoSuchIndex`,

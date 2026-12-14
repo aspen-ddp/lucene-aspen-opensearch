@@ -1,0 +1,142 @@
+package io.github.aspen_ddp.lucene.opensearch
+
+import io.github.aspen_ddp.lucene.{AspenDirectory, IndexConfig}
+import org.opensearch.cluster.metadata.IndexMetadata
+import org.opensearch.common.settings.Settings
+import org.opensearch.common.util.io.IOUtils
+import org.opensearch.core.index.Index
+import org.opensearch.core.index.shard.ShardId
+import org.opensearch.env.{Environment, NodeEnvironment, TestEnvironment}
+import org.opensearch.index.IndexSettings
+import org.opensearch.index.shard.ShardPath
+import org.opensearch.plugins.IndexStorePlugin
+import org.opensearch.test.IndexSettingsModule
+
+import java.io.IOException
+import java.nio.file.{Files, Path}
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.concurrent.duration.*
+import scala.util.Try
+
+/** The plugin's connection to Aspen: an unreachable Aspen system does not stop the node, only its Aspen shards */
+class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
+  /** A plugin whose connection attempts fail while `failing` is set, and otherwise use the test system's client */
+  private class TestPlugin(failing: AtomicBoolean, attempts: AtomicInteger,
+                           gate: CountDownLatch = CountDownLatch(0)) extends AspenEnginePlugin:
+    override protected def aspenRetryFloor: FiniteDuration = 300.millis
+    override protected def aspenConnectWait: FiniteDuration = 10.seconds
+
+    override protected def newAspenNode(settings: Settings, environment: Environment,
+                                        nodeId: String): Option[AspenNode] =
+      attempts.incrementAndGet()
+      gate.await()
+      if failing.get then
+        throw new java.net.ConnectException("injected: Aspen is unreachable")
+      Some(new AspenNode(client, IndexConfig(poolAllocatorId, poolAllocatorId, 4096),
+        AspenNode.directoryOptions(nodeId))(using executionContext))
+
+  private def allocator: String = s"pool:${radicle.poolId.uuid}"
+
+  /** Runs `body` with a plugin whose `createComponents` ran with `settings` on a fresh node environment */
+  private def withPlugin[T](plugin: AspenEnginePlugin, settings: Settings.Builder = configured)
+                           (body: (AspenEnginePlugin, String) => T): T =
+    val home = Files.createTempDirectory("aspen-node-home")
+    // A seeded node id: OpenSearch's randomness otherwise needs its randomized test runner
+    val s = settings.put(Environment.PATH_HOME_SETTING.getKey, home.toString)
+      .put(NodeEnvironment.NODE_ID_SEED_SETTING.getKey, 42L).build()
+    val env = TestEnvironment.newEnvironment(s)
+    val nodeEnv = new NodeEnvironment(s, env)
+    try
+      plugin.createComponents(null, null, null, null, null, null, env, nodeEnv, null, null, null)
+      body(plugin, nodeEnv.nodeId)
+    finally
+      Try(plugin.close())
+      Try(nodeEnv.close())
+      IOUtils.rm(home)
+
+  private def configured: Settings.Builder = Settings.builder()
+    .put(AspenNodeSettings.ClientConfig.getKey, "aspen-client.yaml")
+    .put(AspenNodeSettings.MetadataAllocator.getKey, allocator)
+    .put(AspenNodeSettings.ContentAllocator.getKey, allocator)
+
+  private def factoryOf(plugin: AspenEnginePlugin): IndexStorePlugin.DirectoryFactory =
+    plugin.getDirectoryFactories.get(AspenStoreSettings.StoreType)
+
+  /** Opens shard 0 of a fresh index through `factory` */
+  private def newDirectory(factory: IndexStorePlugin.DirectoryFactory): AspenDirectory =
+    val uuid = s"u-${java.util.UUID.randomUUID()}"
+    val index = new Index("aspen-index", uuid)
+    val settings = IndexSettingsModule.newIndexSettings(index,
+      Settings.builder()
+        .put(AspenEnginePlugin.Enabled.getKey, true)
+        .put(IndexMetadata.SETTING_INDEX_UUID, uuid)
+        .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+        .build(),
+      AspenEnginePlugin.Enabled)
+    val root = Files.createTempDirectory("aspen-shard-path")
+    try
+      val dataPath = Files.createDirectories(root.resolve(uuid).resolve("0"))
+      factory.newDirectory(settings, new ShardPath(false, dataPath, dataPath, new ShardId(index, 0)))
+        .asInstanceOf[AspenDirectory]
+    finally IOUtils.rm(root)
+
+  atest("createComponents finishes while Aspen is unreachable, and shards fail naming the reachability"):
+    blockingly:
+      withPlugin(TestPlugin(AtomicBoolean(true), AtomicInteger())): (plugin, _) =>
+        val e = intercept[IOException](newDirectory(factoryOf(plugin)))
+        e.getMessage should include("cannot reach the Aspen system")
+        e.getMessage should include("aspen.client.config")
+        e.getMessage should include("injected: Aspen is unreachable")
+
+  atest("createComponents does not wait for the connection attempt"):
+    val gate = CountDownLatch(1)
+    val attempts = AtomicInteger()
+    blockingly:
+      withPlugin(TestPlugin(AtomicBoolean(false), attempts, gate)): (plugin, nodeId) =>
+        // createComponents returned while the attempt is still blocked; a shard then waits for it
+        gate.getCount shouldBe 1
+        gate.countDown()
+        val dir = newDirectory(factoryOf(plugin))
+        try dir.options.holder shouldBe nodeId
+        finally dir.close()
+
+  atest("a failed attempt is not retried before the retry floor"):
+    val failing = AtomicBoolean(true)
+    val attempts = AtomicInteger()
+    blockingly:
+      withPlugin(TestPlugin(failing, attempts)): (plugin, _) =>
+        intercept[IOException](newDirectory(factoryOf(plugin)))
+        failing.set(false)
+        intercept[IOException](newDirectory(factoryOf(plugin)))
+        attempts.get shouldBe 1
+
+  atest("once Aspen is reachable, a shard after the retry floor opens, its leases naming the node"):
+    val failing = AtomicBoolean(true)
+    val attempts = AtomicInteger()
+    blockingly:
+      withPlugin(TestPlugin(failing, attempts)): (plugin, nodeId) =>
+        intercept[IOException](newDirectory(factoryOf(plugin)))
+        failing.set(false)
+        Thread.sleep(400)
+        val dir = newDirectory(factoryOf(plugin))
+        try
+          dir.options.holder shouldBe nodeId
+          attempts.get shouldBe 2
+        finally dir.close()
+
+  atest("a malformed allocator still fails createComponents"):
+    blockingly:
+      val e = intercept[IllegalArgumentException]:
+        withPlugin(TestPlugin(AtomicBoolean(false), AtomicInteger()),
+          configured.put(AspenNodeSettings.ContentAllocator.getKey, "nope"))((_, _) => ())
+      e.getMessage should include(AspenNodeSettings.ContentAllocator.getKey)
+
+  atest("a node without aspen.client.config has no Aspen node and fails shards naming the setting"):
+    val attempts = AtomicInteger()
+    blockingly:
+      withPlugin(TestPlugin(AtomicBoolean(false), attempts), Settings.builder()): (plugin, _) =>
+        plugin.aspenNode() shouldBe None
+        val e = intercept[IllegalStateException](newDirectory(factoryOf(plugin)))
+        e.getMessage should include("aspen.client.config")
+        attempts.get shouldBe 0
