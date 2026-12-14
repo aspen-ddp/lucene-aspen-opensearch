@@ -795,9 +795,9 @@ account of what this changes.
   2 s), a replica moved without the Aspen file table changing or any node taking `write.lock`, a node drained by an
   exclude filter, a hand-off cut short while the target holds `write.lock` (its node dies; the source's fence waits out
   the lease, about 3.5 s with 3 s leases, and it stays the one primary), and a relocation cancelled (`_cluster/reroute`
-  `cancel`) while the target is taking the lock: the cancellation reaches the source only once the target's engine
-  reset returns, so the target takes the lock and gives it up as its shard closes, and the source reopens its writer
-  at once and stays the one primary. Each ends with no failed allocation and every acknowledged write.
+  `cancel`) while the target is taking the lock: the target's close does not wait for its engine creation, so the
+  target either takes the lock and gives it up as the reset closes its engine, or, its shard closed first, never
+  takes it, and the source reopens its writer at once and stays the one primary. Each ends with no failed allocation and every acknowledged write.
 - **Allocation (implemented).** Aspen shards report 0 local bytes to the cluster info (the fork's local store size), so
   `DiskThresholdDecider` charges neither a node holding one nor a relocation target for it, and never moves one off a
   node for disk; the node-level watermarks still apply, as they measure the node's real disk, which other indices use

@@ -315,8 +315,9 @@ class AspenRelocationSuite extends AspenOpenSearchSuite:
         gate.awaitReached(30.seconds)
         val cancel = cluster.client(source).admin().cluster().prepareReroute()
           .add(new CancelAllocationCommand(Index, 0, cluster.nodeName(target), false)).execute()
-        // The target's node applies the cancellation by closing the shard, which waits for the engine reset the gate
-        // holds up: let it go on once the cancellation is under way
+        // The target's node applies the cancellation by closing the shard, which does not wait for the engine creation
+        // the gate holds up (the fork creates the engine outside the shard's engine mutex): let it go on once the
+        // cancellation is under way
         Thread.sleep(500)
         gate.open()
         cancel.actionGet(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -332,11 +333,12 @@ class AspenRelocationSuite extends AspenOpenSearchSuite:
         s"${cluster.nodeName(target)}); write.lock waits from the move on: source " +
         s"${waitsSince(source).map(_.toMillis).mkString("[", ", ", "]")} ms, target " +
         s"${waitsSince(target).map(_.toMillis).mkString("[", ", ", "]")} ms")
-      // The cancellation reaches the source only once the target's engine reset returns: the target took write.lock
-      // (its fence and its IndexWriter) and gave it up as its shard closed; the source stayed primary and reopened its
-      // writer (its fence and its IndexWriter), each at once
+      // The target's close does not wait for its engine creation, so the cancellation may reach the source first: the
+      // target took write.lock (its fence and its IndexWriter) and gave it up as its engine was closed, or, its shard
+      // closed by the time the gate opened, never took it; the source stayed primary and reopened its writer (its
+      // fence and its IndexWriter), each at once
       primary shouldBe source
-      waitsSince(target) should have size 2
+      waitsSince(target).size should (be (0) or be (2))
       waitsSince(source) should have size 2
       waitsSince(source).foreach(_ should be < 1.second)
       primaryModeCopies(cluster) shouldBe Seq(primary)
