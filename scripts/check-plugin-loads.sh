@@ -20,6 +20,17 @@ if [ -z "$dist" ]; then
   dist="$(ls -d "$os"/build/distribution/local/opensearch-* | head -1)"
 fi
 
+# Fixed ports, checked free first: a node already on them (another run's, or anything else) would answer the health
+# check below, or make this node fail to bind
+port=19200
+transport=19300
+for p in "$port" "$transport"; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+    echo "FAIL: port $p is already in use: stop what listens on it and rerun" >&2
+    exit 1
+  fi
+done
+
 scratch="$(mktemp -d)"
 pid=""
 cleanup() {
@@ -32,16 +43,6 @@ cp -r "$dist" "$scratch/os"
 home="$scratch/os"
 "$home/bin/opensearch-plugin" install --batch "file://$zip"
 
-# Fixed ports, checked free first: a node already on them (another run's, or anything else) would answer the health
-# check below, or make this node fail to bind
-port=19200
-transport=19300
-for p in "$port" "$transport"; do
-  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
-    echo "FAIL: port $p is already in use: stop what listens on it and rerun" >&2
-    exit 1
-  fi
-done
 "$home/bin/opensearch" -Ediscovery.type=single-node -Ehttp.port=$port -Etransport.port=$transport \
   -Ecluster.name=check-plugin-loads -Enode.name=check-node > "$scratch/stdout.log" 2>&1 &
 pid=$!
