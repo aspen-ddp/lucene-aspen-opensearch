@@ -172,6 +172,14 @@ class AspenTranslogChunkSuite extends AspenOpenSearchSuite:
       // Durable, with no global-checkpoint record after it: the tail walk reads back through its chunks
       val location = manager.add(bigOp("big-1", 1))
       manager.readOperation(location).seqNo shouldBe 1
+      // Each chunk's frame (up to the 4096-byte record limit, plus its header) is longer than what a 4096-byte segment
+      // holds after its own header, so every chunk but the last runs into the next segment, and the last segment in
+      // which a record starts, where the walk begins, starts with the last chunk: in the middle of its set
+      val reader = AspenLogReader.open(dir, AspenTranslogProvider.LogName).get
+      val walkStart = (reader.end.segment to reader.start.segment by -1).iterator.flatMap(reader.firstRecordIn).next()
+      TranslogRecords.decode(reader.readAt(walkStart)) match
+        case ChunkRecord(index, count, _) => assert(index > 0 && index == count - 1, s"chunk $index of $count")
+        case other => fail(s"the tail walk starts at $other, not a chunk in the middle of its set")
       fixture.provider.readLastSyncedGlobalCheckpoint(fixture.shard.context, manager.getTranslogUUID) shouldBe 0
 
   atest("a trim past an oversized op frees all of its chunks"):

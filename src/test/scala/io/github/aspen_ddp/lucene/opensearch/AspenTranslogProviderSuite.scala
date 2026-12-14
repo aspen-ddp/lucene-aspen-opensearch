@@ -119,13 +119,18 @@ class AspenTranslogProviderSuite extends AspenOpenSearchSuite:
       res <- blockingly:
         val dir = open(index)
         withShard(dir): shard =>
-          val noLog = intercept[TranslogCorruptedException](provider.readLastSyncedGlobalCheckpoint(shard.context, "u"))
-          assert(noLog.getMessage.contains("aspen log translog of aspen-index"), noLog.getMessage)
+          def failure(): TranslogCorruptedException =
+            val e = intercept[TranslogCorruptedException](provider.readLastSyncedGlobalCheckpoint(shard.context, "u"))
+            assert(e.getMessage.contains("aspen log translog of aspen-index"), e.getMessage)
+            e
+          val noLog = failure()
+          assert(noLog.getMessage.contains("no log translog"), noLog.getMessage)
           writeHistory(dir, "other", Seq(gcp(3, 1)))
-          intercept[TranslogCorruptedException](provider.readLastSyncedGlobalCheckpoint(shard.context, "u"))
+          val otherHistory = failure()
+          assert(otherHistory.getMessage.contains("holds translog history other, not u"), otherHistory.getMessage)
           writeHistory(dir, "u", Seq(op(0), op(1)))
-          intercept[TranslogCorruptedException](provider.readLastSyncedGlobalCheckpoint(shard.context, "u"))
-          succeed
+          val noRecord = failure()
+          assert(noRecord.getMessage.contains("history u holds no global checkpoint record"), noRecord.getMessage)
     yield res
 
   atest("a store not over an AspenDirectory fails naming the setting"):

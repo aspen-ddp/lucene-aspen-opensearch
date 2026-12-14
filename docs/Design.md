@@ -115,7 +115,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
 - *Records, format version 1.* Each log record is byte 0 the format version (1), byte 1 the type, then a body written
   with OpenSearch's stream output: an op (type 1, `Translog.writeOperations` of the one op), a trim marker (type 2:
   below-term, above-seqNo, and the position it applies before), a global checkpoint (type 3: the checkpoint and the
-  primary term) or a chunk of an oversized op (type 4, below). An unknown version or type fails reading.
+  primary term) or a chunk of an oversized op (type 4, below). An unknown version or type, a body cut short or followed
+  by trailing bytes, or an op record holding other than one operation fails reading.
 - `AspenTranslogManager` in detail:
   - *Binding.* The `AspenLog` is created with the manager, which touches nothing in Aspen; the log binds, and an
     in-memory index of its retained operations (`OpIndex`: position, sequence number, term and size of each op, and
@@ -137,7 +138,9 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     the end of its records: its op was never synced nor persisted, and reading drops it, whether the log ends there
     or a later writer appended after it. Any other chunk out of place is `TranslogCorruptedException`. Trimming never
     cuts inside a set (the log's end can fall between its batches; the target moves back to the op's first chunk),
-    and the provider's tail walk skips chunk records, including a segment whose first record is a chunk in mid-set.
+    and the provider's tail walk decodes only global-checkpoint records, skipping the others by their type byte, so a
+    segment whose first record is a chunk in mid-set is read as any other. A snapshot checks the chunks of a set
+    before the next op it wants but does not put them together.
   - *Syncing.* A sync enqueues a global-checkpoint record (the engine's global checkpoint and primary term) after the
     ops it covers and waits until it is durable: batches commit in order, so the ops are too. When a record becomes
     durable, the sequence numbers of the ops up to it are passed, in log order, to the engine's

@@ -128,7 +128,9 @@ object AspenTranslogProvider:
     reader
 
   /** Reads the tail segment by segment, from the last back to the start's, stopping at the first segment in which a
-    * record starts and whose records (up to where the later segment's were read from) hold a global-checkpoint record
+    * record starts and whose records (up to where the later segment's were read from) hold a global-checkpoint record.
+    * Only global-checkpoint records are decoded: the others, ops and chunks (a segment's first record may be a chunk in
+    * the middle of its set), are told apart by their type byte and skipped
     */
   private def newestGlobalCheckpoint(reader: AspenLogReader): Option[Long] =
     def lastIn(from: LogPosition, until: LogPosition): Option[Long] =
@@ -136,9 +138,10 @@ object AspenTranslogProvider:
       try
         cursor
           .takeWhile((position, _) => Ordering[LogPosition].lt(position, until))
-          .map((_, bytes) => TranslogRecords.decode(bytes))
+          .collect { case (_, bytes) if TranslogRecords.isGlobalCheckpoint(bytes) => bytes }
+          .foldLeft(Option.empty[Array[Byte]])((_, bytes) => Some(bytes))
+          .map(TranslogRecords.decode)
           .collect { case GlobalCheckpointRecord(globalCheckpoint, _) => globalCheckpoint }
-          .foldLeft(Option.empty[Long])((_, gcp) => Some(gcp))
       finally cursor.close()
 
     @tailrec def search(segment: Long, until: LogPosition): Option[Long] =
