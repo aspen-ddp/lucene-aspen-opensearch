@@ -1,14 +1,26 @@
 # lucene-aspen-opensearch
 
 An OpenSearch plugin that stores each shard's Lucene index and translog in [Aspen](https://github.com/aspen-ddp/aspen),
-a distributed transactional object store, through the lucene-aspen library. Shards keep nothing on local disk: replicas
-read the primary's index in place instead of copying it, acknowledged writes survive the loss of every node, and any
-node can take over a shard by opening it.
+a distributed transactional object store, through the lucene-aspen library. Shards keep no Lucene or translog files on
+local disk, and acknowledged writes survive the loss of every node.
 
-**Status:** designed, not built. [The design document](docs/Design.md) explains the approach and what is planned;
-[Todo.txt](Todo.txt) lists the work in priority order.
+**Status:** the translog and the store plugin are implemented and tested: an `index.aspen.enabled` index gets an
+Aspen index per shard, restarted nodes recover their shards from Aspen, and the cluster manager deletes the Aspen
+indexes of deleted indices. Replicas are not supported yet (planned: copy-free replicas reading the primary's index in
+place), so relocation is refused. [The design document](docs/Design.md) describes what is built, its settings,
+operational requirements and known limitations, and marks what is planned; [Todo.txt](Todo.txt) lists the remaining
+work in priority order.
 
 ## Building
 
-Not set up yet. It will need lucene-aspen published locally (`sbt publishLocal` in `../lucene-aspen`, which in turn
-needs Aspen published locally) and OpenSearch 3.10.1.
+The plugin targets a fork of OpenSearch, `aspen-ddp/OpenSearch` (branch `lucene-on-aspen`, 3.11.0-SNAPSHOT, Lucene
+10.6.1), and builds against locally published jars:
+
+1. `sbt publishLocal` in `../aspen`, then in `../lucene-aspen`
+2. `./gradlew publishToMavenLocal localDistro` in `../OpenSearch`, with `JAVA_HOME` a JDK 21
+3. Here: `sbt test` runs the tests against an in-memory Aspen system; `sbt pluginZip` builds
+   `target/lucene-aspen-opensearch-<version>.zip`
+
+`scripts/check-plugin-loads.sh ../OpenSearch` checks the zip loads into the fork's distribution, and
+`scripts/check-plugin-aspen.sh ../OpenSearch ../aspen` runs it against a real one-host Aspen system. See `CLAUDE.md`
+and `docs/Design.md` for details.
