@@ -1,0 +1,91 @@
+package io.github.aspen_ddp.lucene.opensearch
+
+import io.github.aspen_ddp.lucene.{AspenNrtPublisher, WriterFenced}
+import org.apache.lucene.index.SegmentInfos
+import org.apache.lucene.search.ReferenceManager
+import org.opensearch.index.engine.{Engine, EngineConfig, InternalEngine}
+import org.opensearch.index.translog.listener.TranslogEventListener
+
+/** The engine of an Aspen primary: OpenSearch's `InternalEngine`, whose every internal refresh also publishes the
+  * writer's point as the index's NRT checkpoint (`AspenNrtPublisher`), which read-only replicas on other nodes open in
+  * place. Each checkpoint's user data carries `CheckpointUserData`: the processed local checkpoint captured before the
+  * refresh (every operation up to it is in the point) and the primary term at the publish.
+  *
+  * A `WriterFenced` publish (another writer took `write.lock`) fails the engine; any other publish failure is logged
+  * and leaves the refresh successful, the next refresh publishing again. The publisher is closed first on close (the
+  * fork's relocation hand-off swaps the engine by closing it) and on failure; a publish failing once the engine is
+  * stopping is ignored. Nothing depends on the close: the publisher's holds are in the writer, and vanish with it
+  *
+  * @param translogEventListener told of translog events, as `InternalEngine`'s
+  */
+final class AspenPrimaryEngine(config: EngineConfig,
+                               translogEventListener: TranslogEventListener =
+                                 TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER)
+    extends InternalEngine(config, translogEventListener):
+
+  /** Set once the engine begins to close or fail: publishing stops, and its failures are ignored */
+  @volatile private var stopping = false
+
+  /** The processed local checkpoint the next publish records. Written under the internal reader manager's refresh
+    * lock, before each publish
+    */
+  @volatile private var publishing: Long = localCheckpointTracker.getProcessedCheckpoint
+
+  /** Whether the last publish failed, so the next refresh publishes even if the engine's reader is unchanged */
+  @volatile private var retry = false
+
+  /** Tests: runs as each point is published, before its record is written; an exception fails that publish */
+  @volatile private[opensearch] var beforePublish: () => Unit = () => ()
+
+  private def userData(infos: SegmentInfos): java.util.Map[String, String] =
+    beforePublish()
+    CheckpointUserData.encode(publishing, config.getPrimaryTermSupplier.getAsLong)
+
+  private val publisher: AspenNrtPublisher =
+    try
+      new AspenNrtPublisher(documentIndexWriter.getAccumulatingIndexWriter,
+        AspenTranslogProvider.aspenDirectoryOf(config.getStore), Some(userData))
+    catch
+      case e: Throwable =>
+        try super.close()
+        catch case e2: Throwable => e.addSuppressed(e2)
+        throw e
+
+  getReferenceManager(Engine.SearcherScope.INTERNAL).addListener(new ReferenceManager.RefreshListener:
+    override def beforeRefresh(): Unit = publishing = localCheckpointTracker.getProcessedCheckpoint
+
+    override def afterRefresh(didRefresh: Boolean): Unit =
+      if didRefresh || retry then publish()
+  )
+
+  /** Publishes the writer's newest point. Runs inside the internal reader manager's refresh, after `beforeRefresh` */
+  private def publish(): Unit =
+    if !stopping then
+      try
+        publisher.publish()
+        retry = false
+      catch
+        case e: Exception if stopping || isClosed.get =>
+          logger.debug(s"Publishing the NRT checkpoint of ${shardId} failed while the engine is closing", e)
+        case e: WriterFenced =>
+          retry = true
+          failEngine("the NRT checkpoint publish was fenced: another writer took over the index", e)
+          throw e
+        case e: Exception =>
+          retry = true
+          logger.warn(s"Publishing the NRT checkpoint of ${shardId} failed; the next refresh publishes again", e)
+
+  private def closePublisher(): Unit =
+    stopping = true
+    // Null while InternalEngine's constructor runs, or if the publisher's could not be built
+    if publisher != null then
+      try publisher.close()
+      catch case e: Exception => logger.debug(s"Closing the NRT publisher of ${shardId}", e)
+
+  override def close(): Unit =
+    closePublisher()
+    super.close()
+
+  override def failEngine(reason: String, failure: Exception): Unit =
+    closePublisher()
+    super.failEngine(reason, failure)

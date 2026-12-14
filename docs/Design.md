@@ -149,11 +149,12 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   it is true, and `getEngineFactory` returns an `AspenEngineFactory` for such indices (any other index keeps the
   default). Copy-free replicas are still being built, so the setting no longer refuses replicas: `index.number_of_replicas`
   above 0 and `index.auto_expand_replicas` pass its validator. `AspenEngineFactory` is a stage on the way: OpenSearch
-  refuses a `SHARED_STORE` index when no plugin supplies an engine factory, so the factory returns an `InternalEngine`
-  for a primary, refuses a read-only replica (`read-only replicas of Aspen indices are not available yet`), and
+  refuses a `SHARED_STORE` index when no plugin supplies an engine factory, so the factory returns an
+  `AspenPrimaryEngine` (an `InternalEngine` publishing each refresh, see "Copy-free replicas and promotion") for a
+  primary, refuses a read-only replica (`read-only replicas of Aspen indices are not available yet`), and
   refuses an Aspen index whose replication type is not `SHARED_STORE` (`index.aspen.enabled requires
-  index.replication.type = SHARED_STORE; indices created before copy-free replicas must be reindexed`). The publishing
-  engine and the replica engine replace it in later tasks. The shrink, split and clone refusal is in `onIndexModule`:
+  index.replication.type = SHARED_STORE; indices created before copy-free replicas must be reindexed`). The replica
+  engine replaces the refusal in a later task. The shrink, split and clone refusal is in `onIndexModule`:
   `index.resize.source.uuid` is
   added to the target's settings after the request's settings are validated, so no validator sees it, but
   `MetadataCreateIndexService` creates a temporary `IndexService` from the final settings before it publishes the index
@@ -554,7 +555,27 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
 
 Replica shards open the primary's index read-only through `AspenNrtReaderManager`; the primary publishes each refresh
 with `AspenNrtPublisher`. Promotion takes `write.lock` on the replica's own directory, replays the translog from the
-last commit's position and switches engines. Needs a spec first. See `Todo.txt` items 1 and 2.
+last commit's position and switches engines. See `Todo.txt` items 1 and 2, and
+docs/superpowers/specs/2026-12-14-copy-free-replicas-design.md.
+
+- **The primary publishes each refresh (implemented).** `AspenPrimaryEngine` extends `InternalEngine` (as the fork's
+  `IngestionEngine` does) and, once `InternalEngine`'s constructor has run, builds an `AspenNrtPublisher` on the raw
+  `IndexWriter` (`documentIndexWriter.getAccumulatingIndexWriter()`) and the shard's `AspenDirectory` (found under the
+  store's wrappers as the translog provider finds it), then adds a refresh listener to the internal reader manager
+  (`getReferenceManager(INTERNAL)`). The listener captures the processed local checkpoint in `beforeRefresh` (the
+  listeners run inside the manager's refresh, before `lastRefreshedCheckpoint` moves, as `InternalEngine`'s own
+  `LastRefreshedCheckpointListener` reasons) and publishes in `afterRefresh` when the reader changed, or when the last
+  publish failed. Every operation up to the captured checkpoint is in the published point; later ones may be too.
+  Each checkpoint's user data is the writer's last commit's (history and translog UUIDs among them) overlaid with
+  `CheckpointUserData.encode`: `local_checkpoint` and `max_seq_no` both set to the captured checkpoint (a reader knows
+  of nothing above it for certain) and `aspen.primary_term`, the term at the publish
+  (`EngineConfig.getPrimaryTermSupplier`). `CheckpointUserData.decode` reads it back, and a commit's user data too
+  (no term: `None`). A publish failing `WriterFenced` (another writer took `write.lock`) fails the engine and fails the
+  refresh; any other publish failure is logged at warn and the refresh succeeds, the next one publishing again. The
+  publisher is closed first in `close()` (the fork's relocation hand-off swaps the engine by closing it) and in
+  `failEngine`, since `InternalEngine.closeNoLock` is final; a publish failing once the engine is closing or closed is
+  logged at debug and ignored. Nothing depends on that close: the publisher's holds are in the writer and vanish
+  with it.
 
 ## Constraints
 

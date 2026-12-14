@@ -28,7 +28,7 @@ import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
 import java.util.stream.Stream
 
-/** OpenSearch's `InternalEngine` over an `AspenDirectory`, with `AspenTranslogProvider` as its translog provider. The
+/** `AspenPrimaryEngine` (OpenSearch's `InternalEngine` publishing each refresh) over an `AspenDirectory`, with `AspenTranslogProvider` as its translog provider. The
   * engine config follows `EngineTestCase.config`, built by hand because `EngineTestCase` cannot even be initialised
   * outside OpenSearch's randomized runner (its static setup needs OpenSearch's Java agent): a fixed
   * `TieredMergePolicy`, `StandardAnalyzer`, `BM25Similarity` and the default codec, and the global
@@ -85,7 +85,7 @@ final class EngineFixture(dir: AspenDirectory, threadPool: ThreadPool, durabilit
     * @param listener told of translog events after the engine's own listener
     */
   def openEngine(listener: TranslogEventListener = TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER): InternalEngine =
-    val engine = new InternalEngine(config, listener)
+    val engine = new AspenPrimaryEngine(config, listener)
     val handler = new TranslogHandler(EngineFixture.XContentRegistry, shard.indexSettings, engine)
     engine.translogManager().recoverFromTranslog(handler, engine.getProcessedLocalCheckpoint, Long.MaxValue)
     engine
