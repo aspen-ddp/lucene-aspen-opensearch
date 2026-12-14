@@ -1,16 +1,172 @@
 # lucene-aspen-opensearch
 
 An OpenSearch plugin that stores each shard's Lucene index and translog in [Aspen](https://github.com/aspen-ddp/aspen),
-a distributed transactional object store, through the lucene-aspen library. Shards keep no Lucene or translog files on
-local disk, and acknowledged writes survive the loss of every node.
+a distributed transactional object store, through the [lucene-aspen](../lucene-aspen) library. Each shard's data
+exists once, in Aspen. Every copy of the shard (the primary, its replicas, a relocation target) opens that one index
+in place. Nodes keep no Lucene or translog files on local disk, and acknowledged writes survive the loss of every
+OpenSearch node.
 
-**Status:** the translog, the store plugin, copy-free replicas, replica promotion and relocation are implemented and
-tested. An `index.aspen.enabled` index gets an Aspen index per shard; restarted nodes recover their shards from Aspen;
-replicas read the primary's index in place, copying nothing; a replica is promoted when its primary's node fails; shards
-move between nodes without copying data; and the cluster manager deletes the Aspen indexes of deleted indices. Failover
-still waits for the failed primary's lease to lapse (30 s by default). [The design document](docs/Design.md) describes
-what is built, its settings, operational requirements and known limitations, and marks what is planned;
-[Todo.txt](Todo.txt) lists the remaining work in priority order.
+**Status:** implemented and tested on an in-process cluster over an in-memory Aspen system, and run against a real
+Aspen system:
+- the translog;
+- the store plugin;
+- copy-free replicas, promotion and relocation;
+- writer failover in seconds;
+- a lost primary allocated on any node;
+- node-level caches and warming.
+
+It runs on a fork of OpenSearch whose changes are written as general extension points, meant to be proposed upstream.
+[The design document](docs/Design.md) describes what is built, its settings, operational requirements and known
+limitations. [Todo.txt](Todo.txt) lists the remaining work.
+
+## Why this exists
+
+In stock OpenSearch a shard's data lives on the local disks of the nodes that serve it. Durability comes from
+replicas: each is a full copy on another node, kept in step by re-indexing every operation (document replication)
+or by copying every refresh's new segment files (segment replication). So most of what a cluster does besides
+indexing and searching is moving bytes between nodes:
+- a lost replica is rebuilt by copying the whole shard;
+- a relocation copies the whole shard to its target;
+- draining a node or rebalancing copies every shard it moves;
+- adding search capacity means adding full copies.
+
+Remote-backed storage makes the remote store the source of truth, but each node still keeps local copies of the
+segments it serves, and replicas still copy them.
+
+lucene-aspen takes another approach. Lucene files are immutable once written, so a `Directory` needs only appends,
+byte-range reads and atomic metadata changes. Aspen provides all three, transactionally and redundantly, across its
+own hosts. An `AspenDirectory` is a Lucene directory in Aspen with these properties:
+- **one fenced writer, on any host.** A writer that lost `write.lock` can change nothing;
+- **any number of readers on any hosts.** They see each commit, or each refresh of the writer through near-real-time
+  checkpoints, without the writer committing;
+- **a durable, fenced operation log, `AspenLog`.** The next writer replays it after a crash.
+
+That is enough to make an OpenSearch shard a *serving role* rather than a pile of local files. Every node can open
+any shard's index, so recovering, promoting, relocating or adding a copy is a matter of opening it, not copying it.
+Compute and storage scale separately: OpenSearch nodes for indexing and search, Aspen hosts and pools for capacity
+and durability.
+
+## What it offers an OpenSearch deployment
+
+- **Durability without replicas.** With `index.translog.durability: request` (the default), each acknowledged write
+  is a fenced append to the shard's `AspenLog`. The data is as durable as the Aspen pools it is stored in, which are
+  replicated or erasure coded. Losing every OpenSearch node loses no acknowledged write.
+- **Replicas are for search capacity and failover.** A replica opens the primary's index read-only and serves
+  searches from it. It holds no data, receives no operations and copies no files. Replicas are off the write path: a
+  write is acknowledged by the primary alone, so a slow replica never slows writes.
+- **Failover in seconds, with no data copied.** A promoted replica takes `write.lock` on the index it already has
+  open and replays the shared translog since the last flush. It does not wait for the failed primary's lease. A
+  shard with no replica gets a new primary on any other node at once, where stock OpenSearch would wait for the lost
+  node to return.
+- **Moves without copying.** A relocation hands the writer role from source to target. Writes pause briefly at the
+  hand-off and are retried, not failed. Rebalancing and draining a node with an exclude filter move no data: Aspen
+  places the data itself.
+- **No local disk for shard data.** Aspen shards are not charged against disk watermarks. A node's disk holds only
+  each shard's small `_state` and, optionally, a bounded block cache.
+- **Snapshots work as before.** OpenSearch's own snapshot code reads a shard's commits from Aspen, and a restore
+  writes new Aspen indices.
+
+### Modes
+
+The choices that shape cost and behaviour, all with OpenSearch's own settings or the plugin's node settings:
+
+| Choice | Options | What it changes |
+|---|---|---|
+| Translog durability (`index.translog.durability`) | `request` (default): each sync waits for a fenced `AspenLog` batch, shared by concurrent writes (group commit). `async`: periodic syncs | `request` keeps every acknowledged write through any crash and fences a partitioned old primary at its next write. `async` trades the writes acknowledged since the last sync for lower write latency, as in stock OpenSearch |
+| Replicas (`number_of_replicas`) | 0 or more | Adds search capacity and a standby already open on the index. Durability is the same at 0 or more. With 0, a lost primary is still allocated on another node at once (`index.shared_store.allocate_lost_primary`, default `true`) |
+| Read caching (`aspen.cache.memory_size`, `aspen.cache.disk_size`) | An off-heap block cache per node (256 MiB by default), with an optional disk tier under the node's data path | Every read of a block not in the cache is an Aspen range read. The disk tier keeps a bounded working set on local disk, across restarts: the counterpart of OpenSearch's warm tier. Primaries and replicas warm the segments each refresh adds before searches see them (`aspen.prewarm.*`) |
+| Refresh interval (`index.refresh_interval`) | 1 s by default | The primary publishes each refresh to Aspen. Replicas poll at this interval and open the newest point, so it bounds both replica lag and each replica's polling load on Aspen |
+
+Not implemented: a hot tier, with a full local copy of each shard read through `MMapDirectory`. lucene-aspen's
+mirror mode could provide it later ([Design.md](docs/Design.md), Open work).
+
+## Drawbacks compared with stock OpenSearch
+
+- **Reads can go over the network.** A search that touches blocks not in the node's cache waits for Aspen reads.
+  Indices much larger than the cache, or queries over cold parts of them, are slower than on local disk. The disk tier
+  and warming soften this but do not remove it, and there is no hot tier yet.
+- **Each durable write costs an Aspen transaction.** Group commit amortises it under concurrent load, but a single
+  client writing one document at a time waits for a full Aspen transaction (1RTT in the
+  error free case) on each write.
+- **Replicas lag by up to one refresh interval.** A `refresh=true` or `wait_for` write is visible on the primary when
+  acknowledged, and on replicas at their next poll. Realtime get, multi get and term vectors go to the primary.
+  Replication lag statistics and backpressure don't exist yet.
+- **Polling load.** Each replica shard reads Aspen once per refresh interval, whether anything changed or not.
+- **Failover replays the translog since the last flush.** Its time grows with what was indexed since then
+  (`index.translog.flush_threshold_size`).
+- **Replicas are not backups.** There is one copy of the data, so anything written to the primary, including a
+  mistake, is on every replica at once. Protect data with Aspen's redundancy and OpenSearch snapshots.
+- **Another system to run.** An Aspen system, reachable from every node that may host Aspen shards or be elected
+  cluster manager, with host clocks kept in sync (leases assume clocks agree within 25 s).
+- **A fork of OpenSearch.** The plugin needs the fork's extension points (below) and runs only on a distribution
+  built from its `lucene-on-aspen` branch, until those changes are upstream. Every node of the cluster runs the
+  plugin.
+- **Gaps.** Shrink, split and clone are refused for Aspen indices. Upgrading to this version needs a full-cluster
+  restart. [Design.md](docs/Design.md) lists the remaining known limitations.
+
+## How it works
+
+Four layers, each consumed by the one above it:
+
+1. **Aspen.** Transactional objects in storage pools that replicate or erasure-code them, on Aspen's own hosts.
+2. **lucene-aspen.** A general Lucene library that knows nothing of OpenSearch:
+   - `AspenDirectory` (files as chunked Aspen objects, plus the off-heap block cache);
+   - the `write.lock` fence, with leases;
+   - `AspenNrtPublisher` and `AspenNrtReaderManager` for refresh-level readers on other hosts;
+   - `AspenLog`;
+   - `Prewarm`.
+3. **The OpenSearch fork** (`aspen-ddp/OpenSearch`, branch `lucene-on-aspen`). General extension points, each
+   behaving exactly as before for indices that don't use them:
+   - a pluggable translog provider;
+   - directory factories that declare their data remote and their store shared;
+   - a replication type, `SHARED_STORE`, under which replicas receive neither operations nor segment copies;
+   - copy-free peer recovery;
+   - promotion and relocation on a shared index;
+   - allocation rules that know no node holds the data.
+4. **This plugin.** It joins the layers:
+   - the store plugin: an `AspenDirectory` per shard, Aspen index `opensearch/<index UUID>/<shard>`, over one Aspen
+     client per node;
+   - the translog provider: an `AspenTranslogManager` over the shard's `AspenLog`;
+   - the engines: `AspenPrimaryEngine`, an `InternalEngine` that publishes each refresh, and `AspenReplicaEngine`,
+     read-only, over `AspenNrtReaderManager`;
+   - a cluster-manager service that deletes Aspen indices with their OpenSearch index.
+
+Setting `index.aspen.enabled: true` on a new index selects all of it: the `aspen` store type, the
+`SHARED_STORE` replication type and the plugin's engines.
+
+The life of a shard:
+
+- **Write.** The primary indexes into its `IndexWriter` as `InternalEngine` always does. The translog append is a
+  fenced `AspenLog` append, so under `request` durability it is acknowledged once durable in Aspen. Flushes are
+  ordinary Lucene commits into the `AspenDirectory`, which trim the log.
+- **Refresh.** The primary refreshes as usual, then publishes the writer's point to Aspen as a near-real-time
+  checkpoint (one fenced transaction, no commit), carrying the primary term and sequence-number checkpoints.
+- **Replicas.** At each refresh interval a replica checks for a newer checkpoint, opens it in place and warms its new
+  segments before showing it.
+- **Fencing.** The shard directory's lock token is the primary term. A copy that becomes primary takes `write.lock`
+  at once if its term is higher than the holder's. From then on the old primary cannot commit, publish or append:
+  it fails at its next write.
+- **Promotion and relocation.** A promoted replica, or a relocation target at hand-off, takes `write.lock` on the
+  directory it already has open, replays the translog above the last commit and becomes the primary.
+- **Restart.** A restarted node reports its shards as remote data, and reopens and replays them from Aspen.
+
+### Reading the design document
+
+[docs/Design.md](docs/Design.md) is the detailed reference, kept current with the code. Its sections, in order:
+
+- **Route B: copy-free shards.** Why this design was chosen over using Aspen as a blob store behind remote-backed
+  storage, and a table mapping each OpenSearch mechanism onto its lucene-aspen counterpart.
+- **A different replication model.** This README's table below, explained in full for operators.
+- **OpenSearch fork.** Each extension point added to OpenSearch, and why.
+- **The translog.** `AspenTranslogManager`, durability, recovery and trimming.
+- **The store plugin.** Settings, the node's Aspen client, shard-to-index mapping, restarts, deletion, packaging,
+  operational requirements.
+- **Caches and warming.** The block cache, its disk tier and warming.
+- **Copy-free replicas, promotion and relocation.** The engines, fencing by primary term, polling, failure modes.
+- **Constraints, Key trade-offs, Open work.**
+
+lucene-aspen's own [design document](../lucene-aspen/docs/Design.md) explains the directory, its reader modes,
+leases and `AspenLog`. The dated specs in `docs/superpowers/specs/` record how each part was decided.
 
 ## How this differs from OpenSearch's replication model
 
@@ -45,8 +201,9 @@ primary and serves nothing, but its data in Aspen is intact.
 
 The mode is OpenSearch's `index.replication.type: SHARED_STORE`, selected automatically for `index.aspen.enabled`
 indices; setting another replication type on them is refused. An index template may leave the replication type out
-(the plugin adds it); a template that sets `SHARED_STORE` must also set `index.store.type: aspen`, or it is refused. Indices created with `index.aspen.enabled` before
-copy-free replicas existed must be reindexed. [The design document](docs/Design.md), "A different replication
+(the plugin adds it); a template that sets `SHARED_STORE` must also set `index.store.type: aspen`, or it is refused.
+Indices created with `index.aspen.enabled` before copy-free replicas existed must be reindexed.
+[The design document](docs/Design.md), "A different replication
 model", explains each difference and the known limitations.
 
 ## Building
