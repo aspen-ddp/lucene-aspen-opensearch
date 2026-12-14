@@ -124,18 +124,20 @@ item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   relocation target becoming writeable) keeps that engine serving searches, and polling, until the new engine is created
   and has replayed the translog, then swaps it in and closes it: the newest commit may be far behind the point the
   replica showed, and creating the engine may wait out an old primary's lease. Meanwhile index commits and catalog
-  snapshots (a snapshot, `snapshotStoreMetadata`) are acquired from the new engine once it exists, whose deletion policy
-  holds them, as the interim engine of other resets delegates them; before that, while nothing of the copy writes, the
-  replica engine answers. The shard keeps the new engine as pending until the swap, and closing the shard closes it too:
-  the replay fails at its next operation, which the closed shard refuses (failing the new engine), and the close returns
-  once the new engine is closed and `write.lock` released. If the reset fails, the new engine is closed and the shard
-  fails, as before. In `IndexShard.relocated`, after operations are blocked and before the target is asked to become
-  writeable, a shared-store primary flushes and swaps its engine for a `ReadOnlyEngine` on its newest commit, releasing
-  `write.lock`, so the target takes it without waiting. If the hand-off fails after the release, the source reopens a
-  writeable engine while operations are still blocked, and fails the shard if it cannot (the target took the lock). The
-  target activates with the old primary's context: its own entry becomes the one replicated copy, its local checkpoint
-  there is raised to the global checkpoint it knows of, it creates the lease of its own allocation, and that lease
-  counts as current while the routing table still names the old primary.
+  snapshots (a snapshot, `snapshotStoreMetadata`) are acquired from the new engine, whose deletion policy holds them,
+  ignoring `flushFirst` (the engine refuses flushes until its replay is done), as the interim engine of other resets
+  delegates them; before the new engine exists (while it waits for `write.lock`) they are refused with
+  `AlreadyClosedException`, as the interim engine refuses them, since the replica engine's commits are pinned by
+  nothing. The shard keeps the new engine as pending until the swap, and closing the shard closes it too: the replay
+  fails at its next operation, which the closed shard refuses (failing the new engine), and the close returns once the
+  new engine is closed and `write.lock` released. If the reset fails, the new engine is closed and the shard fails, as
+  before. In `IndexShard.relocated`, after operations are blocked and before the target is asked to become writeable, a
+  shared-store primary flushes and swaps its engine for a `ReadOnlyEngine` on its newest commit, releasing `write.lock`,
+  so the target takes it without waiting. If the hand-off fails after the release, the source reopens a writeable engine
+  while operations are still blocked, and fails the shard if it cannot (the target took the lock). The target activates
+  with the old primary's context: its own entry becomes the one replicated copy, its local checkpoint there is raised to
+  the global checkpoint it knows of, it creates the lease of its own allocation, and that lease counts as current while
+  the routing table still names the old primary.
 - **No local disk for remote data (implemented):** `StoreStats` gains a local size (`getLocalSizeInBytes()`), the part
   of the store kept on the node's disk: 0 when `Store.isDataRemote()`, otherwise the full size. It crosses the wire from
   3.11.0 (an older node's stats read back with the full size) and is not in the REST output, so index stats keep the
@@ -646,12 +648,12 @@ without waiting for the old primary's lease is `Todo.txt` item 2.
   operations`); the translog manager is a `NoOpTranslogManager`; `flush`, `forceMerge`, `writeIndexingBuffer` and
   `fillSeqNoGaps` do nothing; `acquireLastIndexCommit` and `acquireSafeIndexCommit` read the newest commit at the call,
   holding nothing but a store reference, so nothing stops a writer deleting its files; while a promoted replica or a
-  relocation target becomes writeable, the fork acquires commits from the new engine instead, whose deletion policy
-  holds them (fork section, "Promotion and relocation"). Closing closes the reader manager only; nothing depends on it,
-  as readers' open files are registered under the directory's lease. Segments and completion stats come from
-  OpenSearch's own code, which the fork opens to engines outside its package: `segments` is `Engine.getSegmentInfo` over
-  the shown reader's `SegmentInfos` (as `NRTReplicationEngine`), and completion stats a `CompletionStatsCache`
-  registered as a refresh listener on the reader manager.
+  relocation target becomes writeable, the fork refuses them until the new engine exists, then acquires them from it,
+  whose deletion policy holds them (fork section, "Promotion and relocation"). Closing closes the reader manager only;
+  nothing depends on it, as readers' open files are registered under the directory's lease. Segments and completion
+  stats come from OpenSearch's own code, which the fork opens to engines outside its package: `segments` is
+  `Engine.getSegmentInfo` over the shown reader's `SegmentInfos` (as `NRTReplicationEngine`), and completion stats a
+  `CompletionStatsCache` registered as a refresh listener on the reader manager.
 - **Polling and lag (implemented).** A replica learns of the primary's refreshes only by polling: the fork never lets
   a shared-store replica go search-idle, and its scheduled refresh (`index.refresh_interval`, 1 s by default) calls the
   replica engine's `maybeRefresh`, which lists the index's file table and reads the latest published checkpoint. A
