@@ -157,7 +157,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       workers.foreach(_.join(60000))
 
   /** Crashes the primary's node `primary` and waits until a surviving copy is the started primary and acknowledges a
-    * write (a probe through `via`), checking that the new primary took `write.lock` once, within its `lockWait`, and
+    * write (a probe through `via`), checking that the new primary waited for `write.lock` within its `lockWait`, and
     * that the probe was acknowledged within `PromotionLimit`. Gives the new primary's node and the time from the crash
     * to the probe's acknowledgement
     */
@@ -178,10 +178,12 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
     info(s"${cluster.nodeName(promoted)} promoted; after the crash, the crashed node was closed and dropped at " +
       s"$dropped ms, the routing table promoted a replica at $routed ms, and the probe was acknowledged at " +
       s"${took.toMillis} ms; the new primary's write.lock waits: ${waits.map(_.toMillis).mkString("[", ", ", "]")} ms")
-    // The new primary took write.lock once, within its lockWait: it waited for the lease rather than failing
+    // The new primary took write.lock twice: first to fence the crashed primary (AspenPrimaryEngine.fenceOtherWriters),
+    // within its lockWait, as it waited for the lease rather than failing; then, at once, through its IndexWriter
     withClue("the new primary's write.lock waits: "):
-      waits should have size 1
+      waits should have size 2
       waits.head should be <= promotionOptions.lockWait + 500.millis
+      waits(1) should be < 1.second
     took should be <= PromotionLimit
     (promoted, took)
 
@@ -313,7 +315,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       val waits = lockWaits(cluster, promoted).drop(waitsBefore(promoted))
       // The new primary waited for the crashed primary's lease in obtainLock, rather than failing and being retried:
       // the fence stays held until a lease expiry after the last renewal, at most one interval before the crash
-      waits should have size 1
+      waits should have size 2
       waits.head should be >= 1.second
       took should be >= (LeaseExpiry - promotionOptions.leaseRenewInterval)
       cluster.startNode(primary)

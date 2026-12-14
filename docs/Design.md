@@ -593,6 +593,22 @@ docs/superpowers/specs/2026-12-14-copy-free-replicas-design.md.
   `failEngine`, since `InternalEngine.closeNoLock` is final; a publish failing once the engine is closing or closed is
   logged at debug and ignored. Nothing depends on that close: the publisher's holds are in the writer and vanish
   with it.
+- **The new primary fences the old one before reading its commit (implemented).** `InternalEngine`'s constructor
+  reads the last commit (its unsafe-commit trim and its local checkpoint tracker) before its `IndexWriter` takes
+  `write.lock`. On promotion the old primary may still hold the lock under a live lease (crashed, or partitioned yet
+  reaching Aspen) while the new engine waits for it; if the old writer committed a flush and trimmed the translog in
+  that window, the new engine would open the newer commit with the older commit's checkpoint and replay a translog
+  trimmed below it, leaving its processed checkpoint stuck. So `AspenPrimaryEngine`, before `InternalEngine`'s
+  constructor runs (`AspenPrimaryEngine.fenceOtherWriters`, in the constructor's argument), takes `write.lock` through
+  the store's directory, waiting up to the directory's `lockWait`, and releases it at once. lucene-aspen's takeover
+  writes a new fence revision, and the release and the writer's own obtain only move it further, so the old holder's
+  revision is superseded for good: its commits and translog appends fail `WriterFenced`, and the commit read afterwards
+  is the last one it made. A failure to take the lock fails engine creation (`EngineCreationFailureException`), as the
+  writer's own failure does. Between the release and the writer's obtain only another writer of the shard could take
+  the lock, and the engine would then wait for it or fail, as without this step. A promoted primary therefore takes
+  `write.lock` twice: once after the old lease lapses, then at once. `AspenEngineCrashSuite` covers the flush during the
+  wait; `AspenPromotionSuite` covers promotion after a primary's node crashes (every acknowledged write, unrefreshed
+  and uncommitted ones included, is on the new primary; replica searches keep succeeding; no failed allocation).
 - **The replica engine (implemented).** `AspenEngineFactory` gives a read-only replica `AspenReplicaEngine`, an `Engine`
   modelled on `ReadOnlyEngine` and `NRTReplicationEngine` (`isReadOnlyReplica` is true, so the fork's
   `EngineBackedIndexerFactory` accepts it). It opens an `AspenNrtReaderManager` on the shard's own `AspenDirectory`

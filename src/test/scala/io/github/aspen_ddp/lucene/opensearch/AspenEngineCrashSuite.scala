@@ -220,13 +220,14 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
         e.getCause shouldBe tragic
     }
 
-  /** An engine opening while the old writer still holds `write.lock`, as a promoted replica's does: `InternalEngine`
-    * creates its translog manager before its `IndexWriter` waits for the lock. Directory `b` waits up to 10 s for the
-    * lock; its wrapper records each wait's start, with the stack, so the old engine works on while the new one is
-    * known to be waiting in `createWriter`. Everything the old engine appended and synced meanwhile stays intact (the new manager wrote nothing to the log early, and read it only once it held the lock): the old
-    * engine's log is unbroken until the lease lapses, and the new engine recovers every acknowledged operation
+  /** An engine opening while the old writer still holds `write.lock`, as a promoted replica's does. Directory `b` waits
+    * up to 10 s for the lock; its wrapper records the first wait's start, with the stack, so the old engine works on
+    * (indexing doc-10 to doc-39 with `REQUEST` durability and syncing, and with `flushDuringWait` committing and
+    * trimming its translog after doc-29) while the new one is known to be waiting, inside its construction. The old
+    * engine's translog stays unbroken until its lease lapses; then the new engine opens and must hold every operation,
+    * with its checkpoints at seq no 39, and go on at 40. The old writer stays fenced: it can neither append nor commit
     */
-  atest("an engine waiting for write.lock touches the old writer's translog only once it holds the lock"):
+  private def openWhileOldWriterWorks(flushDuringWait: Boolean): Future[Assertion] =
     for
       index <- newIndex()
       _ <- blockingly:
@@ -254,12 +255,14 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
               newFixture.provider.readLastSyncedGlobalCheckpoint(newFixture.shard.context, uuid))
             val opening = Future(blocking(newFixture.openEngine()))(using ExecutionContext.global)
             assert(waiting.await(10, TimeUnit.SECONDS), "the new engine never asked for write.lock")
-            assert(waitStack.exists(_.getMethodName == "createWriter"),
-              s"the new engine waited for write.lock outside createWriter: ${waitStack.mkString("\n")}")
-            // The new engine's translog manager exists and waits; the old writer's lease is live
+            assert(waitStack.exists(_.getClassName.startsWith(classOf[AspenPrimaryEngine].getName)),
+              s"the new engine waited for write.lock outside its construction: ${waitStack.mkString("\n")}")
+            // The new engine waits; the old writer's lease is live
             (10 until 30).foreach(i => oldFixture.index(oldEngine, s"doc-$i"))
             oldFixture.globalCheckpoint.set(oldEngine.getPersistedLocalCheckpoint)
             oldEngine.translogManager().syncTranslog()
+            if flushDuringWait then
+              oldEngine.flush(true, true)
             (30 until 40).foreach(i => oldFixture.index(oldEngine, s"doc-$i"))
             assert(!opening.isCompleted, s"the new engine opened while the old lease was live: ${opening.value}")
             assert(oldEngine.translogManager().getTragicExceptionIfClosed == null)
@@ -271,7 +274,13 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
               (0 until 40).map(i => s"doc-$i").filterNot(found(newEngine, _)) shouldBe empty
               maxSeqNo(newEngine) shouldBe 39
               newEngine.getProcessedLocalCheckpoint shouldBe 39
+              newEngine.getPersistedLocalCheckpoint shouldBe 39
               fixtureIndexAfterTakeover(newFixture, newEngine)
+              // The new engine's takeover, release and IndexWriter's own obtain leave the old writer fenced
+              val append = intercept[Exception](oldFixture.index(oldEngine, "zombie"))
+              assert(causes(append).exists(_.isInstanceOf[WriterFenced]), s"the old append was not fenced: $append")
+              intercept[AlreadyClosedException](oldEngine.flush(true, true))
+              found(newEngine, "zombie") shouldBe false
               assert(oldFixture.shard.translogFiles.isEmpty && newFixture.shard.translogFiles.isEmpty,
                 "an engine wrote local translog files")
             finally newEngine.close()
@@ -283,6 +292,12 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
           Try(a.close())
           Try(b.close())
     yield succeed
+
+  atest("an engine waiting for write.lock touches the old writer's translog only once it holds the lock"):
+    openWhileOldWriterWorks(flushDuringWait = false)
+
+  atest("an engine waiting for write.lock reads the commit the old writer made meanwhile"):
+    openWhileOldWriterWorks(flushDuringWait = true)
 
   /** The new engine indexes and syncs after its takeover, continuing the sequence numbers */
   private def fixtureIndexAfterTakeover(fixture: EngineFixture, engine: InternalEngine): Unit =

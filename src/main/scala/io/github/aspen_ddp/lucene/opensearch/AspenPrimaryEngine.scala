@@ -1,10 +1,12 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenNrtPublisher, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenNrtPublisher, WriterFenced}
 import org.apache.lucene.index.SegmentInfos
 import org.apache.lucene.search.ReferenceManager
-import org.opensearch.index.engine.{Engine, EngineConfig, InternalEngine}
+import org.opensearch.index.engine.{Engine, EngineConfig, EngineCreationFailureException, InternalEngine}
 import org.opensearch.index.translog.listener.TranslogEventListener
+
+import java.io.IOException
 
 /** The engine of an Aspen primary: OpenSearch's `InternalEngine`, whose every internal refresh also publishes the
   * writer's point as the index's NRT checkpoint (`AspenNrtPublisher`), which read-only replicas on other nodes open in
@@ -14,14 +16,22 @@ import org.opensearch.index.translog.listener.TranslogEventListener
   * A `WriterFenced` publish (another writer took `write.lock`) fails the engine; any other publish failure is logged
   * and leaves the refresh successful, the next refresh publishing again. The publisher is closed first on close (the
   * fork's relocation hand-off swaps the engine by closing it) and on failure; a publish failing once the engine is
-  * stopping is ignored. Nothing depends on the close: the publisher's holds are in the writer, and vanish with it
+  * stopping is ignored. Nothing depends on the close: the publisher's holds are in the writer, and vanish with it.
+  *
+  * Before `InternalEngine`'s constructor runs, the engine takes the shard's `write.lock` and releases it at once
+  * (`AspenPrimaryEngine.fenceOtherWriters`). `InternalEngine` reads the last commit (its unsafe-commit trim, its
+  * checkpoint tracker) before its `IndexWriter` takes the lock, so a previous writer still holding the lock under a live
+  * lease (a crashed or partitioned primary, while a promoted replica waits for it) could commit and trim the translog
+  * after that read, leaving the new engine with a stale checkpoint and a gap. Taking the lock first moves the fence:
+  * the previous writer's revision is superseded for good (the release and the writer's own takeover only move it
+  * further), so it can no longer commit or append, and the commit read afterwards is the last one it made
   *
   * @param translogEventListener told of translog events, as `InternalEngine`'s
   */
 final class AspenPrimaryEngine(config: EngineConfig,
                                translogEventListener: TranslogEventListener =
                                  TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER)
-    extends InternalEngine(config, translogEventListener):
+    extends InternalEngine(AspenPrimaryEngine.fenceOtherWriters(config), translogEventListener):
 
   /** Set once the engine begins to close or fail: publishing stops, and its failures are ignored */
   @volatile private var stopping = false
@@ -89,3 +99,18 @@ final class AspenPrimaryEngine(config: EngineConfig,
   override def failEngine(reason: String, failure: Exception): Unit =
     closePublisher()
     super.failEngine(reason, failure)
+
+object AspenPrimaryEngine:
+  /** Takes the shard's `write.lock` through the store's directory (waiting for a live holder's lease up to the
+    * directory's `lockWait`) and releases it, so that every earlier holder is fenced; gives `config` back. Between the
+    * release and the `IndexWriter`'s own obtain only another writer of this shard could take the lock, and the writer
+    * would then wait for it, or fail, as it does without this step. A failure to obtain the lock fails engine creation,
+    * as `InternalEngine` fails it when its writer cannot obtain the lock
+    */
+  def fenceOtherWriters(config: EngineConfig): EngineConfig =
+    try config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
+    catch
+      case e: IOException =>
+        throw new EngineCreationFailureException(config.getShardId,
+          "could not take write.lock to fence the previous writer", e)
+    config
