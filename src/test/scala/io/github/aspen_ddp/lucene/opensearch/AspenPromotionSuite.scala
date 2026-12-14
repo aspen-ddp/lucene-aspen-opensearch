@@ -14,22 +14,25 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 /** A copy-free replica takes over when its primary's node crashes: the cluster manager promotes it, and its new
-  * `AspenPrimaryEngine` waits on the shared directory's `write.lock` until the crashed primary's lease lapses, then
-  * replays the shared translog. Three nodes; the primary is on one that is not the cluster manager, so the cluster keeps
-  * its manager through the crash. Short leases (3 s), as `AspenRestartSuite`'s
+  * `AspenPrimaryEngine` takes the shared directory's `write.lock` at once, without waiting for the crashed primary's
+  * lease, as its primary term is higher than the crashed holder's; then it replays the shared translog. Three nodes;
+  * the primary is on one that is not the cluster manager, so the cluster keeps its manager through the crash. The
+  * default leases (30 s), so that a takeover that waited for the lease would be told from one that did not
   */
 class AspenPromotionSuite extends AspenOpenSearchSuite:
-  private val LeaseExpiry = 3.seconds
+  private val LeaseExpiry = 30.seconds
+  private val leaseRenewInterval = 5.seconds
 
   private val promotionOptions: DirectoryOptions =
-    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = LeaseExpiry, lockWait = 4.seconds)
+    clusterOptions.copy(leaseRenewInterval = leaseRenewInterval, leaseExpiry = LeaseExpiry,
+      lockWait = LeaseExpiry + leaseRenewInterval)
 
-  /** How long after the crash the new primary may take to acknowledge a write: the lease, the crashed node's close and
-    * the cluster dropping it, the translog replay, and the cluster manager marking the crashed copy stale (a write's
-    * acknowledgement waits for it). Alone, the suite's promotions take about 4 s; with the whole test run loading the
-    * machine, the cluster manager's updates alone have taken 7 s
+  /** How long after the crash the new primary may take to acknowledge a write: the crashed node's close and the
+    * cluster dropping it, the translog replay, and the cluster manager marking the crashed copy stale (a write's
+    * acknowledgement waits for it), with no lease wait. Under load the cluster manager's updates alone have taken 7 s.
+    * It must stay below `LeaseExpiry`, or a promotion that waited for the lease would pass
     */
-  private val PromotionLimit = LeaseExpiry + 17.seconds
+  private val PromotionLimit = 20.seconds
 
   private val Index = "promoted"
 
@@ -157,7 +160,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       workers.foreach(_.join(60000))
 
   /** Crashes the primary's node `primary` and waits until a surviving copy is the started primary and acknowledges a
-    * write (a probe through `via`), checking that the new primary waited for `write.lock` within its `lockWait` (`obtainLockLimit`), and
+    * write (a probe through `via`), checking that the new primary took `write.lock` at once, and
     * that the probe was acknowledged within `PromotionLimit`. Gives the new primary's node and the time from the crash
     * to the probe's acknowledgement
     */
@@ -179,11 +182,10 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       s"$dropped ms, the routing table promoted a replica at $routed ms, and the probe was acknowledged at " +
       s"${took.toMillis} ms; the new primary's write.lock waits: ${waits.map(_.toMillis).mkString("[", ", ", "]")} ms")
     // The new primary took write.lock twice: first to fence the crashed primary (AspenPrimaryEngine.fenceOtherWriters),
-    // within its lockWait, as it waited for the lease rather than failing; then, at once, through its IndexWriter
+    // then through its IndexWriter. Its primary term is higher than the crashed holder's: neither waited for the lease
     withClue("the new primary's write.lock waits: "):
       waits should have size 2
-      waits.head should be <= obtainLockLimit(promotionOptions)
-      waits(1) should be < 1.second
+      waits.max should be < promotionOptions.lockWait / 2
     took should be <= PromotionLimit
     (promoted, took)
 
@@ -254,7 +256,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
         succeed
       finally writers.stopAll()
 
-  atest("searches on surviving replicas keep succeeding while the old primary's lease runs out"):
+  atest("searches on surviving replicas keep succeeding while a replica is promoted"):
     withCluster(3, promotionOptions): cluster =>
       val primary = create(cluster)
       val survivors = cluster.running.filter(_ != primary)
@@ -297,7 +299,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       (searchesAtPromotion - searchesBeforeCrash) should be > 0L
       succeed
 
-  atest("a promoted replica keeps serving its published point while it waits for write.lock"):
+  atest("a promoted replica keeps serving its published point while it becomes primary"):
     withCluster(3, promotionOptions): cluster =>
       val primary = create(cluster)
       val survivors = cluster.running.filter(_ != primary)
@@ -309,7 +311,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
         eventually(5.seconds, s"the replica on ${cluster.nodeName(node)}"):
           count(cluster, s"_only_nodes:${cluster.nodeId(node)}", manager) == loaded
       // Each survivor's copy, searched on its own, whatever its role; a copy that is primary in its node's routing table
-      // is the promoted one, waiting for the crashed primary's lease or done
+      // is the promoted one, taking over or done
       val low = ConcurrentLinkedQueue[String]()
       val asPrimary = AtomicLong()
       val stop = AtomicBoolean(false)
@@ -334,8 +336,17 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
         searcher.join(30000)
       info(s"${asPrimary.get} searches of the promoted copy as primary until the probe was acknowledged")
       low.asScala.toSeq shouldBe empty
-      // The promoted copy was searched while it waited for write.lock (about 3 s, with searches every 20 ms)
-      asPrimary.get should be > 10L
+      // The promoted copy was searched as primary, in a window of a few hundred ms (searches every 20 ms)
+      asPrimary.get should be > 0L
+
+  atest("a promoted replica takes over while the old primary's lease is still live"):
+    withCluster(3, promotionOptions): cluster =>
+      val primary = create(cluster)
+      val manager = cluster.clusterManager
+      // The crashed node's last renewal was at most one interval before the crash, so its lease could not lapse before
+      // LeaseExpiry minus one interval after the crash
+      val (_, took) = crashAndPromote(cluster, primary, manager)
+      took should be < (LeaseExpiry - leaseRenewInterval)
 
   atest("no failed allocation across the promotion"):
     withCluster(3, promotionOptions): cluster =>
@@ -353,11 +364,11 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
           result
         finally writers.stopAll()
       val waits = lockWaits(cluster, promoted).drop(waitsBefore(promoted))
-      // The new primary waited for the crashed primary's lease in obtainLock, rather than failing and being retried:
-      // the fence stays held until a lease expiry after the last renewal, at most one interval before the crash
+      // The new primary took write.lock at once, rather than failing and being retried, and did not wait for the
+      // crashed primary's lease
       waits should have size 2
-      waits.head should be >= 1.second
-      took should be >= (LeaseExpiry - promotionOptions.leaseRenewInterval)
+      waits.max should be < promotionOptions.lockWait / 2
+      took should be < LeaseExpiry
       cluster.startNode(primary)
       cluster.waitForGreen(Index, 30.seconds)
       missing(cluster, manager, writers.ackedIds) shouldBe empty

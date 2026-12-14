@@ -111,7 +111,7 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
         .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get()
       cluster.client(target).prepareGet("forced", "new").get().isExists shouldBe true
 
-  atest("a node restarted after a crash recovers its shards once the lease expires, without retry_failed"):
+  atest("a node restarted after a crash recovers its shards without waiting for its lease, and without retry_failed"):
     withCluster(3, restartOptions): cluster =>
       create(cluster, "crash", aspenIndex("index.translog.durability" -> "request"))
       indexDocs(cluster, "crash", 100)
@@ -139,12 +139,11 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
         s"write.lock waits after the restart ${waits.map(_.toMillis).mkString("[", ", ", "]")} ms")
       count(cluster, "crash") shouldBe 100
       shardsOn(cluster, "crash", node) shouldBe owned
-      // The fences stay held until a lease expiry (3 s) after the last renewal, at most one interval before the crash
-      sinceCrash should be >= 2500.millis
-      // and the restarted node's recovery waited on it in obtainLock, rather than failing and being retried
+      // The restarted node's recovery took write.lock at once, without waiting for the crashed node's lease: its
+      // shards' primary term was raised by the crash
       waits should not be empty
-      waits.max should be >= 1.second
-      // so no allocation of the restarted node's shards failed
+      waits.max should be < restartOptions.lockWait / 2
+      // and no allocation of the restarted node's shards failed
       failedAllocations.asScala.toSeq shouldBe empty
 
   atest("after a crash, unflushed documents come back from the Aspen translog"):

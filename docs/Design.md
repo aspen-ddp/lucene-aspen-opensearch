@@ -735,9 +735,13 @@ account of what this changes.
   `write.lock` twice: at once because its term is higher, then at once again because the terms are now equal and the lock
   is released. `AspenEngineCrashSuite` covers the flush during the
   wait, which happens only at an equal term (an aborted hand-off, or a recovery at an unchanged term), and a higher
-  term taking the lock from a live engine; `AspenPromotionSuite` covers promotion after a primary's node crashes (every
-  acknowledged write, unrefreshed
-  and uncommitted ones included, is on the new primary; replica searches keep succeeding; no failed allocation).
+  term taking the lock from a live engine; `AspenPromotionSuite` covers promotion after a primary's node crashes,
+  with the default 30 s leases (every acknowledged write, unrefreshed and uncommitted ones included, is on the new
+  primary; replica searches keep succeeding; no failed allocation; both of the new primary's `write.lock` takes
+  within half of `lockWait`; the first write acknowledged well before the crashed node's lease could have lapsed). Alone, the
+  promotion takes about 0.05 to 1 s from the crash to the first acknowledged write, and 7 s at most in the full test
+  run, against a limit of 20 s; a crashed node restarted at the same shards is green again in about 0.2 to 0.4 s,
+  its `write.lock` takes within a few milliseconds.
 - **Takeovers are ordered by primary term (implemented).** The shard directory's lock token is the primary term
   (`AspenDirectory.setLockToken`, set by `AspenPrimaryEngine.fenceOtherWriters` and `createNewHistory`, and, when the
   directory is created, by `AspenDirectoryFactory.newDirectory` to the index metadata's term for the shard, which
