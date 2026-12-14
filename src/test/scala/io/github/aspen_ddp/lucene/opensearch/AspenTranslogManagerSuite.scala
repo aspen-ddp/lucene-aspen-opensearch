@@ -9,7 +9,7 @@ import org.opensearch.threadpool.{TestThreadPool, ThreadPool}
 import java.util.concurrent.{CopyOnWriteArrayList, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.stream.Stream
-import scala.concurrent.Future
+import scala.concurrent.{Future, blocking}
 import scala.concurrent.duration.*
 import scala.util.Try
 
@@ -127,6 +127,22 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
       engine.getPersistedLocalCheckpoint shouldBe 199
       engine.translogManager().isTranslogSyncNeeded shouldBe false
       engine.translogManager().getTranslogStats.estimatedNumberOfOperations shouldBe 200
+
+  atest("syncs and a flush go on while syncs are drained, as a relocation hand-off flushes after draining"):
+    onEngine(): (fixture, engine) =>
+      (0 until 5).foreach(i => fixture.index(engine, s"doc-$i"))
+      fixture.globalCheckpoint.set(4)
+      // IndexShard.relocated drains syncs, then a shared-store primary flushes (which rolls the translog, syncing)
+      // before it hands off; the drain is released only if the hand-off fails
+      val drained = engine.translogManager().drainSync()
+      try
+        val flushed = Future(blocking:
+          engine.flush(true, true)
+          engine.translogManager().syncTranslog())(using scala.concurrent.ExecutionContext.global)
+        scala.concurrent.Await.result(flushed, 20.seconds)
+      finally drained.close()
+      engine.translogManager().getLastSyncedGlobalCheckpoint shouldBe 4
+      engine.translogManager().getTranslogStats.getUncommittedOperations shouldBe 0
 
   atest("no local translog files are written"):
     onEngine(): (fixture, engine) =>

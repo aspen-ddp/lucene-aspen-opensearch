@@ -247,7 +247,10 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     one only when an op was added since the last durable one or the global checkpoint moved, which is also when
     `isTranslogSyncNeeded` is true (as `TranslogWriter.syncNeeded`). So with `Durability.ASYNC` an op is usually
     durable in Aspen at once, but counts as unsynced until the next sync. Waits are bounded by four times the
-    directory's `ioTimeout`, as the log's own blocking calls are; `drainSync` blocks new syncs until released. Both
+    directory's `ioTimeout`, as the log's own blocking calls are. `drainSync` waits for the syncs in progress and pauses
+    none after it: a relocation source drains syncs, then flushes (which syncs) before the hand-off, on the same thread,
+    so pausing them would hang it, and once the source releases `write.lock` the fence stops its appends anyway (a
+    local translog's drain does nothing either). Both
     `syncTranslog` and `ensureTranslogSynced` tell the event listener (`onAfterTranslogSync`, whose engine side trims
     the translog) after the sync, holding no sync permit: its failure reaches the caller without failing the engine,
     as in `InternalTranslogManager`, while a failed sync goes to `onFailure`.

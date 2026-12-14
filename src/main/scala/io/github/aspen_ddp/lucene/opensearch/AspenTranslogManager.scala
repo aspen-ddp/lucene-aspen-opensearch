@@ -60,7 +60,8 @@ import scala.util.{Failure, Success, Try}
   * what the commit covers at once.
   *
   * '''Locks.''' Three, always taken in this order:
-  *  - `syncGate`, a fair semaphore: each sync holds one permit while it runs; `drainSync` takes them all.
+  *  - `syncGate`, a fair semaphore: each sync holds one permit while it runs; `drainSync` takes them all, to wait for
+  *    the syncs in progress, and gives them back at once.
   *  - `completion`: serializes the processing of durable records, so that the consumer sees the sequence numbers in log
   *    order and a record's processing ends only once every record before it has been processed. The consumer (the
   *    engine's `LocalCheckpointTracker`) is called under it, never under `state`.
@@ -304,10 +305,16 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
     val gcp = config.getGlobalCheckpointSupplier.getAsLong
     state.synchronized(unsyncedLocked(gcp))
 
+  /** Waits for the syncs in progress to finish, and pauses none after it: `IndexShard.relocated` drains syncs, then a
+    * shared-store primary flushes before the hand-off, and the flush's roll syncs, on the same thread. Pausing syncs
+    * until the drain is released (as `RemoteFsTranslog`'s skips them, so a relocation source stops uploading) would
+    * hang that flush. Nothing needs the pause: once the source releases `write.lock`, its translog can no longer append
+    * (lucene-aspen's fence), as a local translog, whose drain does nothing, needs none either
+    */
   override def drainSync(): Releasable =
     syncGate.acquireUninterruptibly(SyncPermits)
-    val released = new AtomicBoolean(false)
-    () => if released.compareAndSet(false, true) then syncGate.release(SyncPermits)
+    syncGate.release(SyncPermits)
+    () => ()
 
   /** Waits for `f`, for as long as the log's own blocking calls. A timeout breaks the translog if `breaks` */
   private def await(f: Future[Unit], what: String, breaks: Boolean = true): Unit =
