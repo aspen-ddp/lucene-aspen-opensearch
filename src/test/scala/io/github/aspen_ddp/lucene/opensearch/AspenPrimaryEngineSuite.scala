@@ -15,7 +15,7 @@ import org.scalatest.Assertion
 
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.Future
+import scala.concurrent.{Future, blocking}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -234,6 +234,9 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
     @volatile var failWith: Option[RuntimeException] = None
     /** Whether the engine's translog recovery is pending at a call; set by a test that checks it */
     @volatile var recoveryPending: () => Boolean = () => false
+    /** Holds each call, once it is recorded, until it is opened; `entered` counts the calls held */
+    @volatile var hold: Option[java.util.concurrent.CountDownLatch] = None
+    val entered = new java.util.concurrent.Semaphore(0)
 
     override def apply(reader: DirectoryReader, previous: Option[DirectoryReader], options: PrewarmOptions): Unit =
       readers.add(reader)
@@ -243,9 +246,18 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
         leaves.collect { case s: SegmentReader => s }
           .forall(s => FilterDirectory.unwrap(s.directory()).isInstanceOf[AspenDirectory]),
         segmentNames(reader), previous.map(segmentNames), options, recoveryPending()))
+      entered.release()
+      hold.foreach(_.await(30, TimeUnit.SECONDS))
       failWith.foreach(e => throw e)
 
     def all: Seq[WarmCall] = calls.asScala.toSeq
+
+    /** Waits until `n` calls have been recorded (the first warm runs in the background), failing after 10 s */
+    def awaitCalls(n: Int): Seq[WarmCall] =
+      val deadline = System.nanoTime() + 10.seconds.toNanos
+      while calls.size < n && System.nanoTime() < deadline do Thread.sleep(10)
+      withClue(s"warm calls recorded: ")(calls.size shouldBe n)
+      all
 
   atest("the first refresh after recovery warms the whole index, unwrapped to segment readers"):
     val warm = RecordingWarm()
@@ -253,8 +265,7 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
       fixture.index(engine, "doc-0")
       fixture.index(engine, "doc-1")
       engine.refresh("test")
-      val calls = warm.all
-      calls should have size 1
+      val calls = warm.awaitCalls(1)
       val call = calls.head
       call.previous shouldBe None
       call.segments should not be empty
@@ -268,10 +279,10 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
     withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
       fixture.index(engine, "doc-0")
       engine.refresh("test")
+      warm.awaitCalls(1)
       fixture.index(engine, "doc-1")
       engine.refresh("test")
-      val calls = warm.all
-      calls should have size 2
+      val calls = warm.awaitCalls(2)
       calls(1).previous shouldBe Some(calls(0).segments)
       calls(1).segments should not equal calls(0).segments
     }
@@ -281,6 +292,7 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
     withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
       fixture.index(engine, "doc-0")
       engine.refresh("test")
+      warm.awaitCalls(1)
       engine.refresh("test")
       engine.refresh("test")
       warm.all should have size 1
@@ -312,13 +324,14 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
               newFixture.shard.indexSettings, newEngine)
             newEngine.translogManager().recoverFromTranslog(handler, newEngine.getProcessedLocalCheckpoint,
               Long.MaxValue)
-            // The replay refreshes the internal reader part way, while recovery is pending: none of those warms. The
-            // first refresh once it is done (the recovery's own flush, or the next) warms the whole index
+            // The replay refreshes the internal reader part way, and the recovery ends with a flush: none of those
+            // warms. The first search refresh afterwards warms the whole index
+            warm.all shouldBe empty
             newFixture.index(newEngine, "doc-new")
             newEngine.refresh("test")
-            warm.all should not be empty
-            warm.all.filter(_.duringRecovery) shouldBe empty
-            warm.all.head.previous shouldBe None
+            val calls = warm.awaitCalls(1)
+            calls.head.duringRecovery shouldBe false
+            calls.head.previous shouldBe None
           finally newEngine.close()
         finally
           oldFixture.close()
@@ -343,6 +356,7 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
     withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
       fixture.index(engine, "doc-0")
       engine.refresh("test")
+      warm.awaitCalls(1)
       // Prewarm logs its own failures; what reaches the engine is AlreadyClosedException from a closing directory,
       // which InternalEngine treats as an assertion on an open engine, so another failure stands in for it here
       warm.failWith = Some(new IllegalStateException("injected warm failure"))
@@ -353,15 +367,21 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
       all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
     }
 
-  /** The off-heap bytes the block cache holds after a primary indexes `docs` documents and refreshes once */
+  /** The off-heap bytes a primary's refresh adds to the block cache, after indexing `docs` documents */
   private def cachedAfterRefresh(prewarm: PrewarmOptions, docs: Int): Future[Long] =
     val cache = new BlockCache(64L * 1024 * 1024, None, 1024)
     val options = fast.copy(blockCache = cache, blockSize = 1024, readAheadBlocks = 0, prewarm = prewarm)
     @volatile var used = 0L
     withPrimaryWarming(options, Prewarm.warm, s"$testName-${prewarm.maxBytes}") { (fixture, engine, _) =>
+      // The first warm (of the whole index) runs in the background; the second, of the new segment, before the
+      // refresh returns
+      fixture.index(engine, "warm-doc-first")
+      engine.refresh("test")
+      Thread.sleep(500)
+      val before = cache.memoryStats.used
       (0 until docs).foreach(i => fixture.index(engine, f"warm-doc-$i%010d"))
       engine.refresh("test")
-      used = cache.memoryStats.used
+      used = cache.memoryStats.used - before
     }.map(_ => used)
 
   atest("a refresh fills the block cache with the new segment's warmed files"):
@@ -371,3 +391,47 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
     yield
       withClue(s"cached bytes warmed $warmed, cold $cold: "):
         warmed should be > cold
+
+  atest("an internal refresh (a flush) does not warm; the next search refresh does"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.flush(false, true)
+      Thread.sleep(200)
+      warm.all shouldBe empty
+      engine.refresh("test")
+      warm.awaitCalls(1).head.previous shouldBe None
+    }
+
+  atest("the first warm runs in the background, not holding up the refresh"):
+    val warm = RecordingWarm()
+    val gate = new java.util.concurrent.CountDownLatch(1)
+    warm.hold = Some(gate)
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      try
+        fixture.index(engine, "doc-0")
+        val start = System.nanoTime()
+        engine.refresh("test")
+        (System.nanoTime() - start).nanos should be < 5.seconds
+        withClue("the first warm started: ")(warm.entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true)
+        gate.getCount shouldBe 1
+      finally gate.countDown()
+    }
+
+  atest("closing the engine during a warm releases every reader"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      warm.entered.drainPermits()
+      val gate = new java.util.concurrent.CountDownLatch(1)
+      warm.hold = Some(gate)
+      fixture.index(engine, "doc-1")
+      val refreshing = Future(blocking(Try(engine.refresh("test"))))(using scala.concurrent.ExecutionContext.global)
+      withClue("the warm started: ")(warm.entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true)
+      engine.close()
+      gate.countDown()
+      scala.concurrent.Await.ready(refreshing, 30.seconds)
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+    }

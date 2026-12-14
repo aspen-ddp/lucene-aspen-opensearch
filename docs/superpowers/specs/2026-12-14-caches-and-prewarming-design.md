@@ -105,6 +105,12 @@ holds nothing would make every warm pointless and every read an Aspen read; a no
 
 ### Primary warming
 
+Revised in the final review (docs/Design.md, "Caches and warming", is current): the primary warms only within
+refreshes of the external reference manager, so flushes, realtime gets, recovery and close never wait for a warm; and
+the first, whole-index warm runs in the background, as the fork's shared-store engine swap refreshes inside a
+promotion's or hand-off's pause. The text below is the design as first approved.
+
+
 - `AspenPrimaryEngine` registers a second `RefreshListener` on its INTERNAL reference manager, after the publishing
   listener, so a refresh publishes its checkpoint to replicas before it warms. It is not registered at all when the
   directory's `prewarm.enabled` is false (my call), so a node with warming off has today's refresh path.

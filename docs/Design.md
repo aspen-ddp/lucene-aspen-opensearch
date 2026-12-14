@@ -781,21 +781,28 @@ copy warms the segments a refresh adds before searches see them. See
 - **Warming on replicas (implemented).** `AspenNrtReaderManager` warms every reader it opens, the first one whole,
   within the directory's `prewarm` limits (see "The replica engine").
 - **Warming on primaries (implemented).** `AspenPrimaryEngine` adds a refresh listener on its INTERNAL reference
-  manager, after the publishing listener, so a refresh is published to replicas before it warms. `InternalEngine`'s
-  external manager refreshes the internal one, then swaps its reader in, so the warm completes before searches see
-  the reader. Each internal refresh whose reader differs from the last one warmed calls `Prewarm.warm` on the
-  unwrapped readers (`FilterDirectoryReader.unwrap`: OpenSearch's wrappers have `FilterLeafReader` leaves, and
-  `Prewarm` recognises only `SegmentReader`s), with the last reader warmed as the previous one. The engine keeps a
-  reference to that reader until a newer one replaces it or the engine closes or fails; a refresh whose publish threw
-  before the warm listener ran is covered by the next warm. The first warm after the engine opens (a restart, a
-  promotion or relocation) covers the whole index within the limits, as a replica's first reader does; refreshes
-  while translog recovery is pending do not warm, so the replay is not slowed. With warming disabled no listener is
-  registered. A warm's failures are logged by `Prewarm`; anything that reaches the listener (`AlreadyClosedException`
-  from a closing directory) releases the reader and fails the refresh.
-- **Cost.** Every internal refresh with new segments warms them, including those a realtime get or a flush triggers,
-  so such a refresh can wait up to `aspen.prewarm.timeout`; a refresh's new segments are small, so a warm normally
-  costs a few Aspen round trips, and the full timeout is reached only when Aspen itself is slow. In remote mode the
-  warmer opens each warmed file once more than the segment reader (lucene-aspen's cost of warming).
+  manager, after the publishing listener, so a refresh is published to replicas before it warms. It warms only within
+  a refresh of the EXTERNAL manager (searches' readers; a listener there marks the thread): `InternalEngine`'s external
+  manager refreshes the internal one, then swaps its reader in, so the warm completes before searches see the reader.
+  Internal refreshes of their own (a flush, a realtime get or `_update`, the end of translog recovery, a shard's close)
+  do not warm: no search sees their reader, and the next external refresh warms what they brought, as it compares
+  with the last reader warmed, not the previous internal one. Each warm calls `Prewarm.warm` on the unwrapped readers
+  (`FilterDirectoryReader.unwrap`: OpenSearch's wrappers have `FilterLeafReader` leaves, and `Prewarm` recognises only
+  `SegmentReader`s). The engine keeps a reference to the last reader warmed until a newer one replaces it or the
+  engine closes or fails; a refresh whose publish threw before the warm listener ran is covered by the next warm.
+- **The first warm (implemented).** The first warm after the engine opens (a restart, a promotion or relocation)
+  covers the whole index within the limits, as a replica's first reader does, and runs in the background
+  (`aspen-first-warm` daemon threads), holding its own reference to the reader: the fork's shared-store engine swap
+  refreshes (`reset_engine`) inside a promotion's or relocation hand-off's pause, which must not wait for a whole-index
+  warm. Searches may meet cold segments until it finishes; on a promoted replica or a relocation target most blocks
+  are already in the node's cache, from serving as a replica. Refreshes while translog recovery is pending do not
+  warm. With warming disabled no listener is registered. A warm's failures are logged by `Prewarm`; one that reaches
+  the listener from a warm run in the refresh (`AlreadyClosedException` from a closing directory) releases the reader
+  and fails the refresh, and one from the background warm is logged at debug.
+- **Cost.** A refresh of searches' readers that brings new segments waits for their warm, up to
+  `aspen.prewarm.timeout`; its new segments are small, so a warm normally costs a few Aspen round trips, and the full
+  timeout is reached only when Aspen itself is slow. Flushes, realtime gets and recoveries never wait for a warm. In
+  remote mode the warmer opens each warmed file once more than the segment reader (lucene-aspen's cost of warming).
 
 ## Copy-free replicas, promotion and relocation (implemented)
 

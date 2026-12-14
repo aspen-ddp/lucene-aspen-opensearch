@@ -38,15 +38,16 @@ import java.util.concurrent.atomic.AtomicReference
   * for the holder's lease as before (a relocation's aborted hand-off); a lower term, an engine built from a stale
   * cluster state, fails `EngineCreationFailureException` at once
   *
-  * Each internal refresh that brings new segments also warms them (`Prewarm`, within the shard directory's
-  * `prewarm` limits), after publishing, so replicas are not held up. The internal reference manager is the one to
-  * hook: `InternalEngine`'s external manager refreshes it, then swaps in its reader, so the warm completes before
-  * searches see the reader, as `AspenNrtReaderManager` warms replicas' readers before showing them. The first warm
-  * after the engine opens (after a restart, promotion or relocation) covers the whole index, as a replica's first
-  * reader does; refreshes during translog recovery do not warm, so the replay is not slowed. The engine keeps a
-  * reference to the last reader it warmed, and each warm covers the segments that reader did not have. The cost: an
-  * internal refresh that a realtime get or a flush triggers waits for the warm too, up to `prewarm.timeout`. With
-  * warming disabled no listener is registered.
+  * Each refresh of searches' readers that brings new segments also warms them (`Prewarm`, within the shard
+  * directory's `prewarm` limits), after publishing, so replicas are not held up. The warm runs in the internal
+  * reference manager's refresh: `InternalEngine`'s external manager refreshes it, then swaps in its reader, so the warm
+  * completes before searches see the reader, as `AspenNrtReaderManager` warms replicas' readers before showing them.
+  * Internal refreshes of their own (a flush, a realtime get, the end of translog recovery) do not warm: no search sees
+  * their reader, and the next external refresh warms what they brought. The first warm after the engine opens (after
+  * a restart, promotion or relocation) covers the whole index, as a replica's first reader does, and runs in the
+  * background, so the engine swap that ends a promotion or hand-off does not wait for it; refreshes during translog
+  * recovery do not warm. The engine keeps a reference to the last reader it warmed, and each warm covers the segments
+  * that reader did not have. With warming disabled no listener is registered.
   *
   * @param translogEventListener told of translog events, as `InternalEngine`'s
   * @param warm                  warms a new reader's segments that the previous reader did not have (`Prewarm.warm`;
@@ -101,19 +102,31 @@ final class AspenPrimaryEngine(config: EngineConfig,
     */
   private val lastWarmed = AtomicReference[OpenSearchDirectoryReader](null)
 
+  /** Whether this thread is running a refresh of the EXTERNAL reference manager (searches' readers), which refreshes
+    * the internal manager first: only those internal refreshes warm
+    */
+  private val searchRefresh: ThreadLocal[java.lang.Boolean] = ThreadLocal.withInitial(() => java.lang.Boolean.FALSE)
+
   if aspenDirectory.options.prewarm.enabled then
+    getReferenceManager(Engine.SearcherScope.EXTERNAL).addListener(new ReferenceManager.RefreshListener:
+      override def beforeRefresh(): Unit = searchRefresh.set(java.lang.Boolean.TRUE)
+
+      override def afterRefresh(didRefresh: Boolean): Unit = searchRefresh.set(java.lang.Boolean.FALSE)
+    )
     val internal = getReferenceManager(Engine.SearcherScope.INTERNAL)
     internal.addListener(new ReferenceManager.RefreshListener:
       override def beforeRefresh(): Unit = ()
 
       override def afterRefresh(didRefresh: Boolean): Unit =
-        if !stopping && !recoveryPending then warmNewSegments(internal)
+        if searchRefresh.get && !stopping && !recoveryPending then warmNewSegments(internal)
     )
 
   /** Warms the internal reader's segments that the last reader warmed did not have, then keeps it as the last one.
-    * Runs inside the internal reader manager's refresh, after publishing. A failure of the warm (lucene-aspen's
-    * `Prewarm` logs its own; `AlreadyClosedException` from a closing directory propagates) releases the reader and
-    * propagates
+    * Runs inside the internal reader manager's refresh, within a refresh of the external one, after publishing. The
+    * first warm (no reader warmed yet: the whole index) runs in the background, holding its own reference to the
+    * reader, so a promotion or relocation hand-off, whose engine swap refreshes, never waits for it; later warms run
+    * here, before the external manager shows the reader. A failure of a warm run here (lucene-aspen's `Prewarm` logs its own;
+    * `AlreadyClosedException` from a closing directory propagates) releases the reader and propagates
     */
   private def warmNewSegments(internal: ReferenceManager[OpenSearchDirectoryReader]): Unit =
     val current = internal.acquire()
@@ -121,12 +134,19 @@ final class AspenPrimaryEngine(config: EngineConfig,
     if current eq previous then
       internal.release(current)
     else
-      try warm(FilterDirectoryReader.unwrap(current), Option(previous).map(FilterDirectoryReader.unwrap),
-        aspenDirectory.options.prewarm)
-      catch
-        case e: Throwable =>
-          internal.release(current)
-          throw e
+      if previous == null then
+        current.incRef() // the background warm's own reference, released when it is done
+        AspenPrimaryEngine.firstWarms.execute: () =>
+          try warm(FilterDirectoryReader.unwrap(current), None, aspenDirectory.options.prewarm)
+          catch case e: Throwable => logger.debug(s"The first warm of ${shardId} failed", e)
+          finally current.decRef()
+      else
+        try warm(FilterDirectoryReader.unwrap(current), Some(FilterDirectoryReader.unwrap(previous)),
+          aspenDirectory.options.prewarm)
+        catch
+          case e: Throwable =>
+            internal.release(current)
+            throw e
       Option(lastWarmed.getAndSet(current)).foreach(_.decRef())
       if stopping then releaseLastWarmed()
 
@@ -198,6 +218,14 @@ object AspenPrimaryEngine:
     * options' limits: `Prewarm.warm`'s shape
     */
   type Warm = (DirectoryReader, Option[DirectoryReader], PrewarmOptions) => Unit
+
+  /** Runs each engine's first warm (of the whole index) off the refresh thread: daemon threads, made as needed and
+    * dropped when idle. Each returns within about the warm's timeout; nothing needs them on close
+    */
+  private val firstWarms = java.util.concurrent.Executors.newCachedThreadPool: r =>
+    val t = new Thread(r, "aspen-first-warm")
+    t.setDaemon(true)
+    t
 
   /** Sets the store directory's lock token to the engine's primary term, takes the shard's `write.lock` through it and
     * releases it, so that every earlier holder is fenced; gives `config` back. A higher term than the fence's takes
