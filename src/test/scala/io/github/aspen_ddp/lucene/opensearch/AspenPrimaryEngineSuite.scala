@@ -231,7 +231,9 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
   private final class RecordingWarm extends AspenPrimaryEngine.Warm:
     val calls = new java.util.concurrent.ConcurrentLinkedQueue[WarmCall]()
     val readers = new java.util.concurrent.ConcurrentLinkedQueue[DirectoryReader]()
-    @volatile var failWith: Option[RuntimeException] = None
+    @volatile var failWith: Option[Throwable] = None
+    /** Each call's previous reader's reference count, read once the call's hold is opened */
+    val previousRefCounts = new java.util.concurrent.ConcurrentLinkedQueue[Int]()
     /** Whether the engine's translog recovery is pending at a call; set by a test that checks it */
     @volatile var recoveryPending: () => Boolean = () => false
     /** Holds each call, once it is recorded, until it is opened; `entered` counts the calls held */
@@ -248,6 +250,7 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
         segmentNames(reader), previous.map(segmentNames), options, recoveryPending()))
       entered.release()
       hold.foreach(_.await(30, TimeUnit.SECONDS))
+      previous.foreach(p => previousRefCounts.add(p.getRefCount))
       failWith.foreach(e => throw e)
 
     def all: Seq[WarmCall] = calls.asScala.toSeq
@@ -433,5 +436,49 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
       engine.close()
       gate.countDown()
       scala.concurrent.Await.ready(refreshing, 30.seconds)
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+    }
+
+  atest("the previous reader stays referenced through a warm, even as the engine fails"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      warm.entered.drainPermits()
+      val gate = new java.util.concurrent.CountDownLatch(1)
+      warm.hold = Some(gate)
+      fixture.index(engine, "doc-1")
+      given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
+      val refreshing = Future(blocking(Try(engine.refresh("test"))))
+      withClue("the warm started: ")(warm.entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true)
+      // Failing the engine closes its reader managers without waiting for the refresh, unlike close
+      engine.failEngine("injected failure during a warm", new Exception("injected"))
+      gate.countDown()
+      scala.concurrent.Await.ready(refreshing, 30.seconds)
+      warm.previousRefCounts.asScala.toSeq.map(_ > 0) shouldBe Seq(true)
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+    }
+
+  atest("an interrupted warm leaves the engine open and the thread interrupted"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      warm.failWith = Some(new InterruptedException("injected interrupt"))
+      fixture.index(engine, "doc-1")
+      val interrupted =
+        try
+          engine.refresh("test")
+          Thread.interrupted()
+        finally Thread.interrupted(): Unit
+      warm.failWith = None
+      interrupted shouldBe true
+      engine.ensureOpen()
+      fixture.index(engine, "doc-2")
+      engine.refresh("test")
+      warm.awaitCalls(3)
+      engine.close()
       all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
     }

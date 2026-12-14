@@ -76,6 +76,10 @@ object AspenNodeSettings:
     DefaultPrewarm.copy(maxBytes = PrewarmMaxBytes.get(settings).getBytes,
       timeout = PrewarmTimeout.get(settings).millis.millis)
 
+  /** The keys of the block cache and warming settings that `settings` sets, in `all`'s order */
+  def cacheSettingsSet(settings: Settings): Seq[String] =
+    Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout).filter(_.exists(settings)).map(_.getKey)
+
   /** Parses `pool:<uuid>` or `group:<uuid>`; anything else is an `IllegalArgumentException` naming `key` */
   def parseAllocator(key: String, value: String): ObjectAllocatorId =
     def uuid(s: String): UUID = Try(UUID.fromString(s)).getOrElse(invalid)

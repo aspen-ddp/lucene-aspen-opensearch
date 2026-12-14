@@ -25,8 +25,9 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
   /** A plugin whose connection attempts fail while `failing` is set, and otherwise use the test system's client */
   private class TestPlugin(failing: AtomicBoolean, attempts: AtomicInteger,
                            gate: CountDownLatch = CountDownLatch(0),
-                           applierWait: FiniteDuration = 10.seconds) extends AspenEnginePlugin:
-    override protected def aspenRetryFloor: FiniteDuration = 300.millis
+                           applierWait: FiniteDuration = 10.seconds,
+                           retryFloor: FiniteDuration = 300.millis) extends AspenEnginePlugin:
+    override protected def aspenRetryFloor: FiniteDuration = retryFloor
     override protected def aspenConnectWait: FiniteDuration = 10.seconds
     override protected def aspenApplierConnectWait: FiniteDuration = applierWait
 
@@ -203,11 +204,19 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
   atest("a connection retry reuses the node's cache"):
     val failing = AtomicBoolean(true)
     blockingly:
-      withPlugin(TestPlugin(failing, AtomicInteger()), configured.put("aspen.cache.disk_size", "8mb")): (plugin, _) =>
+      val plugin = TestPlugin(failing, AtomicInteger(), retryFloor = Duration.Zero)
+      withPlugin(plugin, configured.put("aspen.cache.disk_size", "8mb")): (plugin, _) =>
         intercept[IOException](newDirectory(factoryOf(plugin)))
         failing.set(false)
-        Thread.sleep(400)
-        val first = newDirectory(factoryOf(plugin))
+        // The failed attempt's time is recorded just after it fails; until then a new shard does not retry
+        val deadline = System.nanoTime() + 10.seconds.toNanos
+        def reconnect(): AspenDirectory =
+          try newDirectory(factoryOf(plugin))
+          catch
+            case _: IOException if System.nanoTime() < deadline =>
+              Thread.sleep(10)
+              reconnect()
+        val first = reconnect()
         val second = newDirectory(factoryOf(plugin))
         try first.options.blockCache should be theSameInstanceAs second.options.blockCache
         finally

@@ -757,6 +757,8 @@ copy warms the segments a refresh adds before searches see them. See
   - `aspen.prewarm.max_bytes` (default `64mb`) and `aspen.prewarm.timeout` (default `5s`): lucene-aspen's
     `PrewarmOptions` limits per warm, on primaries and replicas; either at zero disables warming. The warmed
     extensions are lucene-aspen's default list.
+
+  On a node without `aspen.client.config` they have no effect, and a warning at startup names those set.
 - **One cache per node (implemented).** With neither cache setting set, shards use lucene-aspen's JVM-wide
   `BlockCache.shared`, as before (several nodes in one JVM, as test clusters run, share it). With either set,
   `AspenNodeCache.build` gives the node its own `BlockCache`, built once in `createComponents` on a node with
@@ -789,7 +791,9 @@ copy warms the segments a refresh adds before searches see them. See
   with the last reader warmed, not the previous internal one. Each warm calls `Prewarm.warm` on the unwrapped readers
   (`FilterDirectoryReader.unwrap`: OpenSearch's wrappers have `FilterLeafReader` leaves, and `Prewarm` recognises only
   `SegmentReader`s). The engine keeps a reference to the last reader warmed until a newer one replaces it or the
-  engine closes or fails; a refresh whose publish threw before the warm listener ran is covered by the next warm.
+  engine closes or fails; a refresh whose publish threw before the warm listener ran is covered by the next warm. The
+  previous reader a warm compares with needs no reference of its own: it is the external manager's current reader,
+  which the external refresh running the warm holds until it returns, even if the engine fails meanwhile.
 - **The first warm (implemented).** The first warm after the engine opens (a restart, a promotion or relocation)
   covers the whole index within the limits, as a replica's first reader does, and runs in the background
   (`aspen-first-warm` daemon threads), holding its own reference to the reader: the fork's shared-store engine swap
@@ -798,7 +802,8 @@ copy warms the segments a refresh adds before searches see them. See
   are already in the node's cache, from serving as a replica. Refreshes while translog recovery is pending do not
   warm. With warming disabled no listener is registered. A warm's failures are logged by `Prewarm`; one that reaches
   the listener from a warm run in the refresh (`AlreadyClosedException` from a closing directory) releases the reader
-  and fails the refresh, and one from the background warm is logged at debug.
+  and fails the refresh, and one from the background warm is logged at debug. An interrupted warm in the refresh is
+  skipped, keeping the thread's interrupt: its new segments stay cold, and the engine stays open.
 - **Cost.** A refresh of searches' readers that brings new segments waits for their warm, up to
   `aspen.prewarm.timeout`; its new segments are small, so a warm normally costs a few Aspen round trips, and the full
   timeout is reached only when Aspen itself is slow. Flushes, realtime gets and recoveries never wait for a warm. In

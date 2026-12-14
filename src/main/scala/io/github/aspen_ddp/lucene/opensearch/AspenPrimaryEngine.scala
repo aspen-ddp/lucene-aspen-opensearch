@@ -125,8 +125,11 @@ final class AspenPrimaryEngine(config: EngineConfig,
     * Runs inside the internal reader manager's refresh, within a refresh of the external one, after publishing. The
     * first warm (no reader warmed yet: the whole index) runs in the background, holding its own reference to the
     * reader, so a promotion or relocation hand-off, whose engine swap refreshes, never waits for it; later warms run
-    * here, before the external manager shows the reader. A failure of a warm run here (lucene-aspen's `Prewarm` logs its own;
-    * `AlreadyClosedException` from a closing directory propagates) releases the reader and propagates
+    * here, before the external manager shows the reader. The previous reader needs no reference of its own: it is the
+    * external manager's current reader, which the external refresh running this holds until it returns. An
+    * interrupted warm keeps the thread's interrupt and is skipped (the new segments stay cold); any other failure of a
+    * warm run here (lucene-aspen's `Prewarm` logs its own; `AlreadyClosedException` from a closing directory
+    * propagates) releases the reader and propagates
     */
   private def warmNewSegments(internal: ReferenceManager[OpenSearchDirectoryReader]): Unit =
     val current = internal.acquire()
@@ -144,17 +147,22 @@ final class AspenPrimaryEngine(config: EngineConfig,
         try warm(FilterDirectoryReader.unwrap(current), Some(FilterDirectoryReader.unwrap(previous)),
           aspenDirectory.options.prewarm)
         catch
+          case e: InterruptedException =>
+            Thread.currentThread().interrupt()
+            logger.debug(s"A warm of ${shardId} was interrupted; its new segments stay cold", e)
           case e: Throwable =>
             internal.release(current)
             throw e
-      Option(lastWarmed.getAndSet(current)).foreach(_.decRef())
+      Option(lastWarmed.getAndSet(current)).foreach(releaseWarmed)
       if stopping then releaseLastWarmed()
 
   /** Releases the last reader warmed, if any; called once the engine stops */
-  private def releaseLastWarmed(): Unit =
-    Option(lastWarmed.getAndSet(null)).foreach: r =>
-      try r.decRef()
-      catch case e: Exception => logger.debug(s"Releasing the last warmed reader of ${shardId}", e)
+  private def releaseLastWarmed(): Unit = Option(lastWarmed.getAndSet(null)).foreach(releaseWarmed)
+
+  /** Releases a reader taken as the last one warmed. Never fails: a failure closing it is logged */
+  private def releaseWarmed(r: OpenSearchDirectoryReader): Unit =
+    try r.decRef()
+    catch case e: Exception => logger.debug(s"Releasing a warmed reader of ${shardId}", e)
 
   /** Whether the engine's translog recovery is still to run or running */
   private def recoveryPending: Boolean =

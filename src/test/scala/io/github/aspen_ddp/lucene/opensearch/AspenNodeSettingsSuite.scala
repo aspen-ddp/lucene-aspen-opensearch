@@ -55,6 +55,12 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     val off = Settings.builder().put("aspen.prewarm.max_bytes", "0b").build()
     assert(!AspenNodeSettings.prewarmOptions(off).enabled)
 
+  test("cacheSettingsSet names the cache and warming settings a node sets, in order"):
+    assert(AspenNodeSettings.cacheSettingsSet(Settings.EMPTY).isEmpty)
+    val s = Settings.builder().put("aspen.prewarm.timeout", "2s").put("aspen.cache.memory_size", "16mb")
+      .put("aspen.client.config", "aspen-client.yaml").build()
+    assert(AspenNodeSettings.cacheSettingsSet(s) == Seq("aspen.cache.memory_size", "aspen.prewarm.timeout"))
+
   test("indexConfig builds the shard indexes' configuration from the settings"):
     val s = Settings.builder()
       .put("aspen.index.metadata_allocator", s"pool:$uuid")
