@@ -18,9 +18,11 @@ that reopen the shard's Aspen index, index deletion by the cluster manager; "The
 replicas, promotion and relocation (the fork's SHARED_STORE replication type, replicas over AspenNrtReaderManager, a
 promoted replica or relocation target taking write.lock and replaying the shared translog; "Copy-free replicas,
 promotion and relocation"), run against a real Aspen system with a replica (scripts/check-plugin-aspen.sh); writer
-failover in seconds (takeovers ordered by primary term; "Promotion"); and a lost primary allocated on any node (the
-fork's index.shared_store.allocate_lost_primary; "Lost primaries"), which closed the last failover gap. Items 1 and 2
-are performance and long-term cleanup. lucene-aspen stays agnostic of its users:
+failover in seconds (takeovers ordered by primary term; "Promotion"); a lost primary allocated on any node (the
+fork's index.shared_store.allocate_lost_primary; "Lost primaries"), which closed the last failover gap; and caches and
+warming (node settings for the block cache, off-heap, with an optional disk tier under the node's data path, the
+counterpart of OpenSearch's warm tier; primaries warm new segments as replicas do; "Caches and warming"). Item 1 is
+long-term cleanup. lucene-aspen stays agnostic of its users:
 changes it needs for an item are made there when the item needs them, and published locally (sbt
 publishLocal). Each item lists them under "Needs from lucene-aspen". Copy-free replicas needed one, made without a
 stored format change: AspenNrtPublisher takes optional user data for each published point (the primary term and
@@ -28,19 +30,7 @@ sequence-number checkpoints), carried in the point's SegmentInfos, which the che
 failover needed a fencing token: stored in the fence (a new FenceState field, 0 for existing fences) and set per
 AspenDirectory, so a takeover at a higher token does not wait for the lease and one at a lower token fails at once.
 
-1. Caches and prewarming
-   Gap: OpenSearch serves from local disk (its hot tier) and caches remote data on disk (its warm tier).
-   lucene-aspen's mirror mode is the counterpart of the hot tier and its remote mode of the warm tier, but its block
-   cache is on-heap only, mirror mode copies whole indexes with no size limit, and a refresh can start with a burst
-   of cache misses.
-   Recommended fix in this project: map OpenSearch's tiers onto the modes (an index setting choosing mirror or
-   remote mode, mirror paths under the node's data path), and prewarm on each replica refresh once lucene-aspen can.
-   Needs from lucene-aspen, in this order: prewarming a newly visible commit's or checkpoint's segments before
-   readers switch to it; cancelling a mirror NRT download that a newer checkpoint supersedes; an on-disk cache tier
-   for remote mode and a size limit for mirror mode built on it; an off-heap block cache. All are library work
-   listed in lucene-aspen's own Todo.txt.
-
-2. Propose the fork's OpenSearch changes upstream
+1. Propose the fork's OpenSearch changes upstream
    Gap: the plugin runs only on the fork's lucene-on-aspen branch, which must be rebased on each upstream release.
    Recommended fix: propose upstream the extension points made on the branch: the translog provider, the remote data
    location of a store, and the shared-store replication type with its recovery, promotion, relocation and

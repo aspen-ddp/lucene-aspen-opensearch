@@ -16,6 +16,9 @@ implemented, as specified in `docs/superpowers/specs/2026-12-14-copy-free-replic
 promotion and relocation"), tested on the in-process cluster and run with a replica against a real Aspen system. They
 make this a different replication model from OpenSearch's own, described for operators in "A different replication
 model". Writer failover takes seconds, not the lease: takeovers are ordered by primary term (see "Promotion").
+Caches and warming are implemented, as specified in `docs/superpowers/specs/2026-12-14-caches-and-prewarming-design.md`
+(see "Caches and warming"): node settings for the block cache and its disk tier, and primaries warming new segments as
+replicas do.
 
 ## What it is
 
@@ -45,8 +48,8 @@ How lucene-aspen's parts map onto OpenSearch's:
 | local translog, or remote translog in an object store | `AspenTranslogManager` over an `AspenLog` |
 | shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard (the store plugin), on an Aspen index replicas open in place instead of copying it |
 | document replication (replicas re-index each operation) or segment replication (replicas copy each refresh's new files) | the `SHARED_STORE` replication type: replicas receive no operations and copy no files; they open each published refresh in place through `AspenNrtReaderManager`, polling at the refresh interval (1 s by default), without the primary committing that often |
-| hot tier (local disk) | lucene-aspen's mirror mode: a local copy of each commit read through `MMapDirectory` |
-| warm tier (remote data, cached on disk) | lucene-aspen's remote mode: block reads from Aspen through a block cache (no on-disk tier yet) |
+| hot tier (local disk) | not used: lucene-aspen's mirror mode (a local copy of each commit read through `MMapDirectory`) is possible later (Open work) |
+| warm tier (remote data, cached on disk) | lucene-aspen's remote mode: block reads from Aspen through the node's block cache, off-heap, with an optional disk tier (`aspen.cache.*`, see "Caches and warming") |
 | remote store fence (conditional writes) | lucene-aspen's `write.lock` fence, which every writer transaction and log append checks |
 | replica promotion in seconds | a replica promoted with no data copy: it takes `write.lock` on the index it already reads, at once because its primary term is higher than the old primary's, and replays the shared translog |
 | relocation: the target copies the shard, then takes over | a copy-free hand-off: the source releases `write.lock`, the target takes it and replays the little the translog holds past the source's flush |
@@ -481,6 +484,8 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
     on, as `pool:<uuid>` or `group:<uuid>`. Required when `aspen.client.config` is set: a missing or malformed value
     fails node startup, naming the setting (an unreachable Aspen system does not: see below).
   - `aspen.index.chunk_size`: new shard indexes' chunk size, default `8mb` (`IndexConfig`'s default).
+  - `aspen.cache.memory_size`, `aspen.cache.disk_size`, `aspen.prewarm.max_bytes`, `aspen.prewarm.timeout`: the block
+    cache and warming (see "Caches and warming").
 
   Operational requirement: every node that may host Aspen shards, or be elected cluster manager, needs these settings,
   with the same values (see Operational requirements below).
@@ -526,7 +531,8 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   the shards unassigned until an operator runs `POST _cluster/reroute?retry_failed=true` once Aspen is back.
   `newFSDirectory` is unsupported for this store type.
 - **Directory options (implemented).** lucene-aspen's defaults, with `holder` the node id (`NodeEnvironment.nodeId()`),
-  so leases name the node, and `lockWait = leaseExpiry + leaseRenewInterval` (35 s). It matters only at an equal
+  so leases name the node, the node's block cache and warming limits (see "Caches and warming"), and
+  `lockWait = leaseExpiry + leaseRenewInterval` (35 s). It matters only at an equal
   primary term (see "Promotion"): a higher term takes `write.lock` at once. After a crash, the node's old lease holds
   `write.lock` until it expires, but a restarted node's shards are reallocated at a raised term and take it at once. An
   equal-term takeover (an aborted relocation hand-off whose target died holding the lock) waits the lease out in
@@ -720,6 +726,8 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
     least one live Aspen host (Runtime permissions above).
   - After an Aspen outage longer than a shard's `index.allocation.max_retries` allocation attempts, its shards stay
     unassigned until `POST _cluster/reroute?retry_failed=true` (Shard to Aspen index above).
+  - Direct memory covers `aspen.cache.memory_size` (256 MiB by default) besides Netty's buffers, and data nodes with
+    `aspen.cache.disk_size` set have that much disk free under their first data path (see "Caches and warming").
 - **Known limitations.**
   - `RemoveCorruptedShardDataCommand` (`opensearch-shard remove-corrupted-data`) rewrites the shard's state file
     with the default `IndexDataLocation.LOCAL`, as it does for searchable snapshot indices (existing OpenSearch
@@ -734,6 +742,60 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   - Nothing keeps Aspen shards off nodes without `aspen.client.config`: one placed there fails, and allocation retries
     elsewhere until `index.allocation.max_retries` runs out (an allocation decider could refuse such nodes; not
     planned yet, as the operational requirement above covers it).
+
+## Caches and warming (implemented)
+
+OpenSearch serves hot data from local disk and caches remote data on disk (its warm tier). Here every shard reads in
+lucene-aspen's remote mode, through a block cache with an optional disk tier: the counterpart of the warm tier. Every
+copy warms the segments a refresh adds before searches see them. See
+`docs/superpowers/specs/2026-12-14-caches-and-prewarming-design.md`.
+
+- **Node settings (implemented).** Node-scoped, not dynamic (`AspenNodeSettings`):
+  - `aspen.cache.memory_size` (default `256mb`, `BlockCache.DefaultMaxBytes`; must be positive): the cache's
+    off-heap memory tier.
+  - `aspen.cache.disk_size` (default `0b`: no disk tier): the bound of the disk tier.
+  - `aspen.prewarm.max_bytes` (default `64mb`) and `aspen.prewarm.timeout` (default `5s`): lucene-aspen's
+    `PrewarmOptions` limits per warm, on primaries and replicas; either at zero disables warming. The warmed
+    extensions are lucene-aspen's default list.
+- **One cache per node (implemented).** With neither cache setting set, shards use lucene-aspen's JVM-wide
+  `BlockCache.shared`, as before (several nodes in one JVM, as test clusters run, share it). With either set,
+  `AspenNodeCache.build` gives the node its own `BlockCache`, built once in `createComponents` on a node with
+  `aspen.client.config`, before the connection starts: not per connection attempt, as a retry would find the disk
+  tier's lock held by the failed attempt's cache. Every `AspenNode` the connection builds puts it and the prewarm
+  options into its `DirectoryOptions` (`AspenEnginePlugin.nodeDirectoryOptions`). `Plugin.close` closes it
+  best-effort; crash-only, nothing depends on it (the OS drops a dead process's disk tier lock, and the tier's next
+  open rescans its folder).
+- **The disk tier (implemented).** Under `<first node data path>/aspen-cache` (`nodes/0/aspen-cache` under
+  `path.data`), beside OpenSearch's own file cache folder (`cache`), one per node, and only on nodes with the data role
+  (others read no blocks; the setting is logged as ignored there). No `plugin-security.policy` grant is needed:
+  OpenSearch's policy lets all code read and write under `path.data` (`OpenSearchPolicy`'s data path permission),
+  which `scripts/check-plugin-aspen.sh` confirms by running its data node with a disk tier. OpenSearch's start-up
+  checks for stray shard data and `opensearch-node repurpose` look only at the node path's `indices` (and the latter
+  `cache`) folders, so they ignore `aspen-cache`; a node repurposed away from the data role keeps the folder until an
+  operator removes it, which is safe whenever the node is down (it is a cache).
+- **Start-up checks (implemented).** `aspen.cache.memory_size` larger than the JVM's direct memory limit
+  (`JvmInfo`'s, which OpenSearch's JVM ergonomics set to half the heap unless configured) fails node startup naming
+  the setting: the off-heap cache counts against it, and Netty shares it. Over half of it is logged at warn; a limit
+  reported as 0 (unknown) skips the check. A disk tier that cannot be opened (`DiskCacheInUse`, an I/O failure) fails
+  startup too, naming `aspen.cache.disk_size` and the path.
+- **Warming on replicas (implemented).** `AspenNrtReaderManager` warms every reader it opens, the first one whole,
+  within the directory's `prewarm` limits (see "The replica engine").
+- **Warming on primaries (implemented).** `AspenPrimaryEngine` adds a refresh listener on its INTERNAL reference
+  manager, after the publishing listener, so a refresh is published to replicas before it warms. `InternalEngine`'s
+  external manager refreshes the internal one, then swaps its reader in, so the warm completes before searches see
+  the reader. Each internal refresh whose reader differs from the last one warmed calls `Prewarm.warm` on the
+  unwrapped readers (`FilterDirectoryReader.unwrap`: OpenSearch's wrappers have `FilterLeafReader` leaves, and
+  `Prewarm` recognises only `SegmentReader`s), with the last reader warmed as the previous one. The engine keeps a
+  reference to that reader until a newer one replaces it or the engine closes or fails; a refresh whose publish threw
+  before the warm listener ran is covered by the next warm. The first warm after the engine opens (a restart, a
+  promotion or relocation) covers the whole index within the limits, as a replica's first reader does; refreshes
+  while translog recovery is pending do not warm, so the replay is not slowed. With warming disabled no listener is
+  registered. A warm's failures are logged by `Prewarm`; anything that reaches the listener (`AlreadyClosedException`
+  from a closing directory) releases the reader and fails the refresh.
+- **Cost.** Every internal refresh with new segments warms them, including those a realtime get or a flush triggers,
+  so such a refresh can wait up to `aspen.prewarm.timeout`; a refresh's new segments are small, so a warm normally
+  costs a few Aspen round trips, and the full timeout is reached only when Aspen itself is slow. In remote mode the
+  warmer opens each warmed file once more than the segment reader (lucene-aspen's cost of warming).
 
 ## Copy-free replicas, promotion and relocation (implemented)
 
@@ -978,8 +1040,15 @@ different replication model" gives the operators' account of what this changes.
 
 ## Open work
 
-See `Todo.txt`, in priority order (copy-free replicas, promotion and relocation, failover in seconds and a lost
-primary allocated on any node are implemented: see above): caches and prewarming, and upstream OpenSearch changes. Each item lists what it needs from lucene-aspen.
+See `Todo.txt`, in priority order (copy-free replicas, promotion and relocation, failover in seconds, a lost
+primary allocated on any node, and caches and warming are implemented: see above): upstream OpenSearch changes. Each
+item lists what it needs from lucene-aspen.
+
+Possible later, not planned: OpenSearch's hot tier through lucene-aspen's mirror mode (a full local copy of each shard
+read through `MMapDirectory`), per index or per node. It needs more than a setting: a mirror directory's open blocks
+until its newest commit is local, but `newDirectory` runs on the cluster applier thread within 10 s; nothing would
+remove a mirror's local copy when its index is deleted or its shard moves; and mirror replicas lag further, as they
+download each checkpoint before showing it. Taken up if remote mode with a disk tier proves too slow in practice.
 
 A node creating many Aspen shards in one cluster state can still lag: `newDirectory`'s bounds are per shard (2 s for
 the connection, 10 s to open), and the shards of one cluster state are created one after another on the applier

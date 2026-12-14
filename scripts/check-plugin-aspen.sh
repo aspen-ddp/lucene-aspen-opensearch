@@ -123,7 +123,9 @@ start_node() { # home name http-port transport-port extra-settings...
 home="$scratch/os"
 start_node "$home" check-node "$port" "$transport" > "$scratch/os.out" 2>&1 &
 os_pid=$!
-start_node "$scratch/os2" check-node-2 "$port2" "$transport2" -Enode.roles=data > "$scratch/os2.out" 2>&1 &
+# The data node has its own block cache with a disk tier under its data path (aspen.cache.*)
+start_node "$scratch/os2" check-node-2 "$port2" "$transport2" -Enode.roles=data -Easpen.cache.memory_size=32mb \
+  -Easpen.cache.disk_size=64mb > "$scratch/os2.out" 2>&1 &
 os2_pid=$!
 h="127.0.0.1:$port"
 up=0
@@ -186,6 +188,20 @@ if find "$home/data" "$scratch/os2/data" -path "*/indices/$uuid/*" \( -name inde
   fail "a local index or translog directory exists under a shard path"
 fi
 echo "Indexed and searched documents in index $uuid"
+
+# The data node's disk tier gets block files from its shard copies' reads: allowed under path.data with no policy
+# grant. Disk writes are asynchronous, so poll
+curl -s --max-time 30 "$h/aspen-check/_search?q=msg:aspen&preference=_replica" > /dev/null
+curl -s --max-time 30 "$h/aspen-check/_search?q=msg:aspen&preference=_primary" > /dev/null
+tier="$scratch/os2/data/nodes/0/aspen-cache"
+cached=0
+for _ in $(seq 1 50); do
+  if [ -d "$tier/blocks" ] && find "$tier/blocks" -type f | grep -q .; then cached=1; break; fi
+  sleep 0.2
+done
+[ "$cached" -eq 1 ] || fail "the data node's disk tier ($tier) holds no block files"
+[ ! -e "$home/data/nodes/0/aspen-cache" ] || fail "the node without cache settings has a disk tier"
+echo "The data node's disk tier holds $(find "$tier/blocks" -type f | wc -l) block files"
 
 # A snapshot reads the primaries' commits from Aspen through OpenSearch's own snapshot code
 curl -s --max-time 30 -XPUT "$h/_snapshot/check-repo" "${json[@]}" \

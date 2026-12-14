@@ -1,6 +1,6 @@
 # Caches and prewarming: design
 
-Status: approved (Todo.txt item 1)
+Status: implemented (Todo.txt item 1, now removed)
 
 ## Intent
 
