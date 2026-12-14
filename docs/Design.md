@@ -62,6 +62,12 @@ item 5). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   document-replication `InternalEngine` indices on a local store until item 2, and not with a plugin's custom
   `TranslogDeletionPolicyFactory`, which a plugin provider would ignore. `Store.trimUnsafeCommits(Path)` stays,
   deprecated, beside the new `trimUnsafeCommits(long)`, so the public API stays compatible (`:server:japicmp`).
+- **Remote data location (implemented):** `IndexStorePlugin.DirectoryFactory.isDataRemote(IndexSettings)` (default
+  false) declares that the directories a factory creates keep the shard's data off the node's local disk;
+  `Store.isDataRemote()` asks the store's factory. `IndexShard` then persists the shard's `ShardStateMetadata` with
+  `IndexDataLocation.REMOTE`, as it already did for searchable snapshot indices, and at node startup the gateway
+  (`TransportNodesGatewayStartedShardHelper`) reports such a copy without opening a local Lucene index, which a shard
+  in Aspen does not have. Factories that do not override it, OpenSearch's own included, behave as before.
 - **A store shared with the primary (planned, item 2):** a replica mode in which replicas neither commit nor copy files.
   Needs its own spec.
 
