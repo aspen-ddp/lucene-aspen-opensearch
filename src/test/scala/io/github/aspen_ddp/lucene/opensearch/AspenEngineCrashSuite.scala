@@ -13,7 +13,7 @@ import org.opensearch.threadpool.{TestThreadPool, ThreadPool}
 
 import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.Future
+import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -219,3 +219,74 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
         val e = intercept[AlreadyClosedException](call())
         e.getCause shouldBe tragic
     }
+
+  /** An engine opening while the old writer still holds `write.lock`, as a promoted replica's does: `InternalEngine`
+    * creates its translog manager before its `IndexWriter` waits for the lock. Directory `b` waits up to 10 s for the
+    * lock; its wrapper records each wait's start, with the stack, so the old engine works on while the new one is
+    * known to be waiting in `createWriter`. Everything the old engine appended and synced meanwhile stays intact (the new manager wrote nothing to the log early, and read it only once it held the lock): the old
+    * engine's log is unbroken until the lease lapses, and the new engine recovers every acknowledged operation
+    */
+  atest("an engine waiting for write.lock touches the old writer's translog only once it holds the lock"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val pool = new TestThreadPool("aspen-engine-crash")
+        val a = open(index)
+        val b = AspenDirectory.open(index, fast.copy(lockWait = 10.seconds))(using executionContext)
+        val waiting = new java.util.concurrent.CountDownLatch(1)
+        @volatile var waitStack: Seq[StackTraceElement] = Seq.empty
+        val waiter = new org.apache.lucene.store.FilterDirectory(b):
+          override def obtainLock(name: String): org.apache.lucene.store.Lock =
+            if name == AspenDirectory.WriteLock && waiting.getCount > 0 then
+              waitStack = Thread.currentThread.getStackTrace.toSeq
+              waiting.countDown()
+            super.obtainLock(name)
+        val oldFixture = EngineFixture(a, pool, Translog.Durability.REQUEST)
+        val newFixture = EngineFixture(waiter, pool, Translog.Durability.REQUEST)
+        try
+          oldFixture.bootstrap()
+          val failures = FailureRecorder()
+          val oldEngine = oldFixture.openEngine(failures)
+          try
+            (0 until 10).foreach(i => oldFixture.index(oldEngine, s"doc-$i"))
+            val uuid = oldEngine.translogManager().getTranslogUUID
+            newFixture.globalCheckpoint.set(
+              newFixture.provider.readLastSyncedGlobalCheckpoint(newFixture.shard.context, uuid))
+            val opening = Future(blocking(newFixture.openEngine()))(using ExecutionContext.global)
+            assert(waiting.await(10, TimeUnit.SECONDS), "the new engine never asked for write.lock")
+            assert(waitStack.exists(_.getMethodName == "createWriter"),
+              s"the new engine waited for write.lock outside createWriter: ${waitStack.mkString("\n")}")
+            // The new engine's translog manager exists and waits; the old writer's lease is live
+            (10 until 30).foreach(i => oldFixture.index(oldEngine, s"doc-$i"))
+            oldFixture.globalCheckpoint.set(oldEngine.getPersistedLocalCheckpoint)
+            oldEngine.translogManager().syncTranslog()
+            (30 until 40).foreach(i => oldFixture.index(oldEngine, s"doc-$i"))
+            assert(!opening.isCompleted, s"the new engine opened while the old lease was live: ${opening.value}")
+            assert(oldEngine.translogManager().getTragicExceptionIfClosed == null)
+            assert(failures.failures.isEmpty, s"the old translog failed: ${failures.failures}")
+            oldEngine.ensureOpen()
+            a.stopLeaseRenewal()
+            val newEngine = Await.result(opening, 30.seconds)
+            try
+              (0 until 40).map(i => s"doc-$i").filterNot(found(newEngine, _)) shouldBe empty
+              maxSeqNo(newEngine) shouldBe 39
+              newEngine.getProcessedLocalCheckpoint shouldBe 39
+              fixtureIndexAfterTakeover(newFixture, newEngine)
+              assert(oldFixture.shard.translogFiles.isEmpty && newFixture.shard.translogFiles.isEmpty,
+                "an engine wrote local translog files")
+            finally newEngine.close()
+          finally Try(oldEngine.close())
+        finally
+          oldFixture.close()
+          newFixture.close()
+          ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+          Try(a.close())
+          Try(b.close())
+    yield succeed
+
+  /** The new engine indexes and syncs after its takeover, continuing the sequence numbers */
+  private def fixtureIndexAfterTakeover(fixture: EngineFixture, engine: InternalEngine): Unit =
+    fixture.index(engine, "after-takeover")
+    found(engine, "after-takeover") shouldBe true
+    maxSeqNo(engine) shouldBe 40
+    engine.getPersistedLocalCheckpoint shouldBe 40
