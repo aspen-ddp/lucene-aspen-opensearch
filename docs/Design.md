@@ -809,8 +809,8 @@ account of what this changes.
   the whole translog above the last commit (operations already in Lucene are skipped). Under `Durability.REQUEST` every
   acknowledged write was a fenced `AspenLog` append before its acknowledgement, so the new primary has all of them,
   unrefreshed and uncommitted ones included. While it takes the lock (at once at a higher term) and replays, the
-  promoted copy keeps its replica engine (the fork's reset, above), so its searches keep showing the last published point it had, never the
-  older newest commit (`AspenPromotionSuite`: a promoted copy searched through the takeover never shows fewer
+  promoted copy keeps its replica engine (the fork's reset, above), so its searches keep showing the last published
+  point it had, never the older newest commit (`AspenPromotionSuite`: a promoted copy searched through the takeover never shows fewer
   documents than were published). The other replicas show the old primary's last published point until the new primary's
   first publish, once its replay is done. An old primary still alive (a partition) is fenced: its next append, commit or publish fails
   `WriterFenced` and fails its engine. If the new engine cannot take the lock (only at an equal term, within
