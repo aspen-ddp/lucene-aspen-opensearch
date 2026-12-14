@@ -208,3 +208,30 @@ class AspenReplicaEngineSuite extends AspenOpenSearchSuite:
         assert(replica.getProcessedLocalCheckpoint == 1L)
       }
     }
+
+  atest("the replica lists the segments of the point it shows"):
+    withShard { shard =>
+      withReplica(shard) { replica =>
+        (0 until 3).foreach(i => shard.index(s"doc-$i"))
+        shard.primary.refresh("test")
+        replica.refresh("test")
+        val primarySegments = shard.primary.segments(false).asScala.filter(_.isSearch).map(_.getName).toSet
+        val replicaSegments = replica.segments(false).asScala.filter(_.isSearch)
+        assert(replicaSegments.nonEmpty)
+        assert(replicaSegments.map(_.getName).toSet == primarySegments)
+        assert(replicaSegments.map(_.getNumDocs).sum == 3)
+      }
+    }
+
+  atest("the replica reports completion stats"):
+    withShard { shard =>
+      withReplica(shard) { replica =>
+        shard.index("doc-0")
+        shard.primary.refresh("test")
+        replica.refresh("test")
+        val stats = replica.completionStats("*")
+        assert(stats != null)
+        assert(stats.getSizeInBytes == 0L)
+        assert(replica.completionStats().getSizeInBytes == 0L)
+      }
+    }

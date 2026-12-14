@@ -133,6 +133,10 @@ item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   a node nothing for holding or receiving such a shard; node-level watermarks, read from the file system, are
   unchanged. Searchable snapshot shards (whose factory declares remote data) keep reporting their full size, as their
   disk use is weighed by `WarmDiskThresholdDecider` against the node's file cache.
+- **Engine stats for plugin engines (implemented):** `Engine.getSegmentInfo(SegmentInfos, boolean)`, which every
+  engine's `segments` uses, is `protected final`, and `CompletionStatsCache` (its constructor and `get`) is public, both
+  `@ExperimentalApi`, so an engine from an `EngineFactory` outside OpenSearch's engine package (`AspenReplicaEngine`)
+  reports segments and completion stats with OpenSearch's own code. Behaviour is unchanged.
 
 ## The translog (implemented)
 
@@ -596,9 +600,10 @@ docs/superpowers/specs/2026-12-14-copy-free-replicas-design.md.
   operations`); the translog manager is a `NoOpTranslogManager`; `flush`, `forceMerge`, `writeIndexingBuffer` and
   `fillSeqNoGaps` do nothing; `acquireLastIndexCommit` and `acquireSafeIndexCommit` read the newest commit at the call,
   holding nothing but a store reference. Closing closes the reader manager only; nothing depends on it, as readers'
-  open files are registered under the directory's lease. Two stats are approximations until the fork exposes what
-  they need: `segments` is empty (`Engine.getSegmentInfo` is package-private) and completion stats are computed on
-  each call (`CompletionStatsCache` is package-private).
+  open files are registered under the directory's lease. Segments and completion stats come from OpenSearch's own
+  code, which the fork opens to engines outside its package: `segments` is `Engine.getSegmentInfo` over the shown
+  reader's `SegmentInfos` (as `NRTReplicationEngine`), and completion stats a `CompletionStatsCache` registered as a
+  refresh listener on the reader manager.
 
 ## Constraints
 

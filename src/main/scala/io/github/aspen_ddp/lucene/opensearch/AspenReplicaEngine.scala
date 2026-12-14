@@ -4,16 +4,13 @@ import io.github.aspen_ddp.lucene.AspenNrtReaderManager
 import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, IndexCommit, SegmentInfos,
   SoftDeletesDirectoryReaderWrapper}
 import org.apache.lucene.search.ReferenceManager
-import org.apache.lucene.search.suggest.document.CompletionTerms
 import org.apache.lucene.store.AlreadyClosedException
-import org.opensearch.common.FieldMemoryStats
 import org.opensearch.common.concurrent.GatedCloseable
 import org.opensearch.common.lucene.Lucene
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader
-import org.opensearch.common.regex.Regex
 import org.opensearch.common.util.io.IOUtils
 import org.opensearch.core.index.shard.ShardId
-import org.opensearch.index.engine.{Engine, EngineConfig, EngineCreationFailureException, EngineException,
+import org.opensearch.index.engine.{CompletionStatsCache, Engine, EngineConfig, EngineCreationFailureException, EngineException,
   SafeCommitInfo, Segment}
 import org.opensearch.index.seqno.{LocalCheckpointTracker, SeqNoStats}
 import org.opensearch.index.translog.{NoOpTranslogManager, ShardTranslogContext, Translog, TranslogManager,
@@ -24,7 +21,6 @@ import java.io.Closeable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.BiFunction
-import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
 /** The engine of a read-only replica of an Aspen index (`EngineConfig.isReadOnlyReplica`): it reads the primary's index
@@ -64,6 +60,7 @@ final class AspenReplicaEngine(config: EngineConfig) extends Engine(config):
   @volatile private var tracker: LocalCheckpointTracker = scala.compiletime.uninitialized
   @volatile private var readerManager: ReplicaReaderManager = scala.compiletime.uninitialized
   @volatile private var noOpTranslogManager: TranslogManager = scala.compiletime.uninitialized
+  @volatile private var completionStatsCache: CompletionStatsCache = scala.compiletime.uninitialized
 
   store.incRef()
   private var aspenManager: AspenNrtReaderManager = null
@@ -81,6 +78,8 @@ final class AspenReplicaEngine(config: EngineConfig) extends Engine(config):
       override def beforeRefresh(): Unit = ()
       override def afterRefresh(didRefresh: Boolean): Unit = if didRefresh then shownChanged()
     )
+    completionStatsCache = new CompletionStatsCache(() => acquireSearcher("completion_stats"))
+    readerManager.addListener(completionStatsCache)
     config.getInternalRefreshListener.forEach(l => readerManager.addListener(l))
   catch
     case NonFatal(e) =>
@@ -204,10 +203,8 @@ final class AspenReplicaEngine(config: EngineConfig) extends Engine(config):
 
   override def getIndexBufferRAMBytesUsed: Long = 0
 
-  /** Empty for now: `Engine.getSegmentInfo`, which every engine's `segments` uses, is package-private, and the fork
-    * does not expose it yet
-    */
-  override def segments(verbose: Boolean): java.util.List[Segment] = java.util.List.of()
+  override def segments(verbose: Boolean): java.util.List[Segment] =
+    java.util.Arrays.asList(getSegmentInfo(getLatestSegmentInfos, verbose)*)
 
   override def writeIndexingBuffer(): Unit = ()
 
@@ -257,26 +254,8 @@ final class AspenReplicaEngine(config: EngineConfig) extends Engine(config):
 
   override def advanceMaxSeqNoOfUpdatesOrDeletes(maxSeqNoOfUpdatesOnPrimary: Long): Unit = ()
 
-  /** Computed on each call, as `CompletionStatsCache` (not public) computes it, without the cache */
   override def completionStats(fieldNamePatterns: String*): CompletionStats =
-    val searcher = acquireSearcher("completion_stats")
-    val fields =
-      try
-        val sizes = for
-          leaf <- searcher.getIndexReader.leaves().asScala
-          info <- leaf.reader().getFieldInfos.asScala
-          size <- leaf.reader().terms(info.name) match
-            case terms: CompletionTerms => Some(terms.suggester().ramBytesUsed())
-            case _ => None
-        yield info.name -> size
-        sizes.groupMapReduce(_._1)(_._2)(_ + _)
-      finally searcher.close()
-    val filtered =
-      if fieldNamePatterns.isEmpty then null
-      else
-        val matching = fields.filter((name, _) => Regex.simpleMatch(fieldNamePatterns.toArray, name))
-        new FieldMemoryStats(matching.map((k, v) => k -> java.lang.Long.valueOf(v)).asJava)
-    new CompletionStats.Builder().sizeInBytes(fields.values.sum).fieldMemoryStats(filtered).build()
+    completionStatsCache.get(fieldNamePatterns*)
 
 object AspenReplicaEngine:
   val NoOperations: String = "a shared-store replica receives no operations"
