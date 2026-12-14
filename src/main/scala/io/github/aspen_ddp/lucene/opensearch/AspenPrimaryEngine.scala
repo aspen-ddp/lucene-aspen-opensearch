@@ -13,6 +13,11 @@ import java.io.IOException
   * place. Each checkpoint's user data carries `CheckpointUserData`: the processed local checkpoint captured before the
   * refresh (every operation up to it is in the point) and the primary term at the publish.
   *
+  * Nothing is published until the engine's translog recovery is done (`TranslogManager.ensureCanFlush`): the publisher
+  * is built, which publishes the writer's point, at the first refresh after it. Until then the writer holds only the
+  * last commit and the part of the translog replayed so far, which may be far behind the point the previous writer
+  * published; as checkpoints are ordered by writer epoch, replicas would show it in place of that point.
+  *
   * A `WriterFenced` publish (another writer took `write.lock`) fails the engine; any other publish failure is logged
   * and leaves the refresh successful, the next refresh publishing again. The publisher is closed first on close (the
   * fork's relocation hand-off swaps the engine by closing it) and on failure; a publish failing once the engine is
@@ -51,28 +56,46 @@ final class AspenPrimaryEngine(config: EngineConfig,
     beforePublish()
     CheckpointUserData.encode(publishing, config.getPrimaryTermSupplier.getAsLong)
 
-  private val publisher: AspenNrtPublisher =
-    try
-      new AspenNrtPublisher(documentIndexWriter.getAccumulatingIndexWriter,
-        AspenTranslogProvider.aspenDirectoryOf(config.getStore), Some(userData))
+  /** The shard's directory, found as the translog provider finds it; checked at construction */
+  private val aspenDirectory: AspenDirectory =
+    try AspenTranslogProvider.aspenDirectoryOf(config.getStore)
     catch
       case e: Throwable =>
         try super.close()
         catch case e2: Throwable => e.addSuppressed(e2)
         throw e
 
+  /** Built at the first refresh once translog recovery is done; null until then. Guarded by `publisherLock` */
+  private var publisher: AspenNrtPublisher = null
+  private val publisherLock = new Object
+
   getReferenceManager(Engine.SearcherScope.INTERNAL).addListener(new ReferenceManager.RefreshListener:
     override def beforeRefresh(): Unit = publishing = localCheckpointTracker.getProcessedCheckpoint
 
     override def afterRefresh(didRefresh: Boolean): Unit =
-      if didRefresh || retry then publish()
+      if didRefresh || retry || publisherLock.synchronized(publisher == null) then publish()
   )
 
-  /** Publishes the writer's newest point. Runs inside the internal reader manager's refresh, after `beforeRefresh` */
+  /** Whether the engine's translog recovery is still to run or running */
+  private def recoveryPending: Boolean =
+    try
+      translogManager().ensureCanFlush()
+      false
+    catch case _: IllegalStateException => true
+
+  /** Publishes the writer's newest point, building the publisher (which publishes it) on the first call once translog
+    * recovery is done. Runs inside the internal reader manager's refresh, after `beforeRefresh`
+    */
   private def publish(): Unit =
-    if !stopping then
+    if !stopping && !recoveryPending then
       try
-        publisher.publish()
+        publisherLock.synchronized:
+          if publisher == null then
+            if !stopping then
+              publisher = new AspenNrtPublisher(documentIndexWriter.getAccumulatingIndexWriter, aspenDirectory,
+                Some(userData))
+          else
+            publisher.publish()
         retry = false
       catch
         case e: Exception if stopping || isClosed.get =>
@@ -87,10 +110,13 @@ final class AspenPrimaryEngine(config: EngineConfig,
 
   private def closePublisher(): Unit =
     stopping = true
-    // Null while InternalEngine's constructor runs, or if the publisher's could not be built
-    if publisher != null then
-      try publisher.close()
-      catch case e: Exception => logger.debug(s"Closing the NRT publisher of ${shardId}", e)
+    // Null until translog recovery is done, or if it could not be built; publisherLock is null while InternalEngine's
+    // constructor runs (a failure there closes the engine)
+    if publisherLock != null then
+      publisherLock.synchronized:
+        if publisher != null then
+          try publisher.close()
+          catch case e: Exception => logger.debug(s"Closing the NRT publisher of ${shardId}", e)
 
   override def close(): Unit =
     closePublisher()

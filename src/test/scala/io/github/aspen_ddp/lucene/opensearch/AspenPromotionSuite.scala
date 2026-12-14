@@ -297,6 +297,46 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       (searchesAtPromotion - searchesBeforeCrash) should be > 0L
       succeed
 
+  atest("a promoted replica keeps serving its published point while it waits for write.lock"):
+    withCluster(3, promotionOptions): cluster =>
+      val primary = create(cluster)
+      val survivors = cluster.running.filter(_ != primary)
+      val manager = cluster.clusterManager
+      // Refreshed and published, never flushed: the index's newest commit holds none of them
+      val loaded = 200
+      indexDocs(cluster, manager, 0, loaded, WriteRequest.RefreshPolicy.WAIT_UNTIL)
+      for node <- survivors do
+        eventually(5.seconds, s"the replica on ${cluster.nodeName(node)}"):
+          count(cluster, s"_only_nodes:${cluster.nodeId(node)}", manager) == loaded
+      // Each survivor's copy, searched on its own, whatever its role; a copy that is primary in its node's routing table
+      // is the promoted one, waiting for the crashed primary's lease or done
+      val low = ConcurrentLinkedQueue[String]()
+      val asPrimary = AtomicLong()
+      val stop = AtomicBoolean(false)
+      val searcher = new Thread(() =>
+        while !stop.get do
+          for node <- survivors do
+            try
+              val role = Option(cluster.clusterService(node).state.routingTable.index(Index).shard(0).primaryShard)
+                .filter(_.currentNodeId == cluster.nodeId(node)).fold("replica")(_ => "primary")
+              val hits = count(cluster, s"_only_nodes:${cluster.nodeId(node)}", manager)
+              if role == "primary" then
+                asPrimary.incrementAndGet()
+              if hits < loaded then
+                low.add(s"${cluster.nodeName(node)} as $role: $hits hits")
+            catch case e: Throwable => low.add(s"${cluster.nodeName(node)}: $e")
+          Thread.sleep(20)
+      , "promoted-searcher")
+      searcher.start()
+      try crashAndPromote(cluster, primary, manager)
+      finally
+        stop.set(true)
+        searcher.join(30000)
+      info(s"${asPrimary.get} searches of the promoted copy as primary until the probe was acknowledged")
+      low.asScala.toSeq shouldBe empty
+      // The promoted copy was searched while it waited for write.lock (about 3 s, with searches every 20 ms)
+      asPrimary.get should be > 10L
+
   atest("no failed allocation across the promotion"):
     withCluster(3, promotionOptions): cluster =>
       val primary = create(cluster)

@@ -108,6 +108,60 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
       }
     }
 
+  atest("a new primary publishes nothing until its translog replay is done"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val pool = new TestThreadPool("aspen-primary-engine")
+        val a = open(index)
+        val b = open(index)
+        val c = open(index)
+        val oldFixture = EngineFixture(a, pool, Translog.Durability.REQUEST)
+        val newFixture = EngineFixture(b, pool, Translog.Durability.REQUEST)
+        try
+          oldFixture.bootstrap()
+          val oldEngine = oldFixture.openEngine().asInstanceOf[AspenPrimaryEngine]
+          val docs = 50
+          try
+            // New documents, then updates of some: the replay looks versions up, which refreshes the new engine's
+            // internal reader part way
+            (0 until docs).foreach(i => oldFixture.index(oldEngine, s"doc-$i", s"""{"v":1}"""))
+            oldEngine.refresh("test")
+            (0 until docs by 5).foreach(i => oldFixture.index(oldEngine, s"doc-$i", s"""{"v":2}"""))
+            oldEngine.refresh("test")
+            published(c)(reader => assert(reader.numDocs == docs))
+          finally oldEngine.close()
+          // The old primary stopped, committing nothing: its operations are in its published point and its translog
+          val newEngine = new AspenPrimaryEngine(newFixture.config)
+          try
+            // Opened, holding write.lock, not yet replayed: replicas still see the old primary's point
+            published(c)(reader => assert(reader.numDocs == docs))
+            // The processed checkpoint at each publish: a point published part way through the replay is behind the
+            // one the old primary published, and replicas would show it in its place
+            val atPublish = new java.util.concurrent.ConcurrentLinkedQueue[Long]()
+            newEngine.beforePublish = () => atPublish.add(newEngine.getProcessedLocalCheckpoint)
+            val handler = new org.opensearch.index.engine.TranslogHandler(EngineFixture.XContentRegistry,
+              newFixture.shard.indexSettings, newEngine)
+            newEngine.translogManager().recoverFromTranslog(handler, newEngine.getProcessedLocalCheckpoint,
+              Long.MaxValue)
+            val last = (docs + docs / 5 - 1).toLong
+            newEngine.getProcessedLocalCheckpoint shouldBe last
+            withClue("the processed checkpoint at each point published: "):
+              atPublish.asScala.toSeq.filter(_ < last) shouldBe empty
+            newEngine.refresh("test")
+            published(c): reader =>
+              assert(reader.numDocs == docs)
+              assert(sources(reader, "doc-5") == Seq("""{"v":2}"""))
+          finally newEngine.close()
+        finally
+          oldFixture.close()
+          newFixture.close()
+          ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+          Try(a.close())
+          Try(b.close())
+          Try(c.close())
+    yield succeed
+
   atest("a publish failure other than WriterFenced leaves the refresh successful"):
     withPrimary { (fixture, engine, b) =>
       val failures = AtomicInteger(1)
