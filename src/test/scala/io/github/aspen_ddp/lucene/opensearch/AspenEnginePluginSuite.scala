@@ -85,14 +85,11 @@ class AspenEnginePluginSuite extends AnyFunSuite:
   test("the engine factory refuses an enabled index that is not SHARED_STORE, with the reindex message"):
     val doc = Settings.builder().put("index.replication.type", "DOCUMENT").build()
     val e = intercept[IllegalArgumentException]:
-      AspenEngineFactory.check(indexSettings(settings(true, 0, doc)), readOnlyReplica = false)
+      AspenEngineFactory.check(indexSettings(settings(true, 0, doc)))
     assert(e.getMessage == AspenStoreSettings.ReindexMessage)
     val none = intercept[IllegalArgumentException]:
-      AspenEngineFactory.check(indexSettings(settings(true, 0)), readOnlyReplica = false)
+      AspenEngineFactory.check(indexSettings(settings(true, 0)))
     assert(none.getMessage == AspenStoreSettings.ReindexMessage)
 
-  test("the engine factory accepts a SHARED_STORE primary and refuses a read-only replica for now"):
-    AspenEngineFactory.check(indexSettings(settings(true, 0, shared)), readOnlyReplica = false)
-    val e = intercept[UnsupportedOperationException]:
-      AspenEngineFactory.check(indexSettings(settings(true, 0, shared)), readOnlyReplica = true)
-    assert(e.getMessage == "read-only replicas of Aspen indices are not available yet")
+  test("the engine factory accepts a SHARED_STORE index"):
+    AspenEngineFactory.check(indexSettings(settings(true, 0, shared)))

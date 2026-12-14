@@ -142,8 +142,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   index setting enabling Aspen is set; the provider creates an `AspenTranslogManager` for the shard's `AspenDirectory`,
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
   taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until item 1
-  lands, the plugin refuses resize for these indices (replicas are accepted by the settings, see below, but a replica
-  engine does not exist yet).
+  lands, the plugin refuses resize for these indices (replicas are accepted by the settings, see below; their engine
+  is `AspenReplicaEngine`, while promotion and relocation are still being built).
 - `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and `Final`: an index
   never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an `AspenTranslogProvider` when
   it is true, and `getEngineFactory` returns an `AspenEngineFactory` for such indices (any other index keeps the
@@ -151,10 +151,10 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   above 0 and `index.auto_expand_replicas` pass its validator. `AspenEngineFactory` is a stage on the way: OpenSearch
   refuses a `SHARED_STORE` index when no plugin supplies an engine factory, so the factory returns an
   `AspenPrimaryEngine` (an `InternalEngine` publishing each refresh, see "Copy-free replicas and promotion") for a
-  primary, refuses a read-only replica (`read-only replicas of Aspen indices are not available yet`), and
-  refuses an Aspen index whose replication type is not `SHARED_STORE` (`index.aspen.enabled requires
-  index.replication.type = SHARED_STORE; indices created before copy-free replicas must be reindexed`). The replica
-  engine replaces the refusal in a later task. The shrink, split and clone refusal is in `onIndexModule`:
+  primary and an `AspenReplicaEngine` (reading the primary's index in place) for a read-only replica
+  (`EngineConfig.isReadOnlyReplica`), and refuses an Aspen index whose replication type is not `SHARED_STORE`
+  (`index.aspen.enabled requires index.replication.type = SHARED_STORE; indices created before copy-free replicas must
+  be reindexed`). The shrink, split and clone refusal is in `onIndexModule`:
   `index.resize.source.uuid` is
   added to the target's settings after the request's settings are validated, so no validator sees it, but
   `MetadataCreateIndexService` creates a temporary `IndexService` from the final settings before it publishes the index
@@ -576,6 +576,29 @@ docs/superpowers/specs/2026-12-14-copy-free-replicas-design.md.
   `failEngine`, since `InternalEngine.closeNoLock` is final; a publish failing once the engine is closing or closed is
   logged at debug and ignored. Nothing depends on that close: the publisher's holds are in the writer and vanish
   with it.
+- **The replica engine (implemented).** `AspenEngineFactory` gives a read-only replica `AspenReplicaEngine`, an `Engine`
+  modelled on `ReadOnlyEngine` and `NRTReplicationEngine` (`isReadOnlyReplica` is true, so the fork's
+  `EngineBackedIndexerFactory` accepts it). It opens an `AspenNrtReaderManager` on the shard's own `AspenDirectory`
+  (found as the translog provider finds it), so it shows the newer of the primary's latest published checkpoint and
+  its newest commit, and never writes to the index nor takes `write.lock`. A `ReferenceManager` over it, in the same
+  file, wraps each new reader as `ReadOnlyEngine` does (`SoftDeletesDirectoryReaderWrapper`, then
+  `OpenSearchDirectoryReader.wrap`), warms it with the config's warmer, and is what both searcher scopes use; the
+  config's internal refresh listeners are wired on it, as `NRTReplicationEngine` wires them (the external ones, for
+  `wait_for` refreshes, are the primary's concern). `refreshNeeded` is always true, so the scheduled refresh polls Aspen
+  through `maybeRefresh` (non-blocking); `refresh(source)` refreshes blocking, which the fork's forced sync of a
+  shared-store recovery target relies on. Each new reader fast-forwards a `LocalCheckpointTracker` to the local
+  checkpoint (and max sequence number) of its user data (`CheckpointUserData.decode`), never backwards; the persisted
+  checkpoint is the processed one, as the data is durable in Aspen, and `getSeqNoStats` reports both. The last synced
+  global checkpoint is read with the translog provider's `readLastSyncedGlobalCheckpoint` (the log's read-only view, no
+  lock), for the translog history the shown point names, at open and after each refresh. A failing refresh (Aspen
+  unreachable) or global-checkpoint read is logged at warn and keeps the current reader or value: it never fails the
+  engine. `index`, `delete` and `noOp` throw `UnsupportedOperationException` (`a shared-store replica receives no
+  operations`); the translog manager is a `NoOpTranslogManager`; `flush`, `forceMerge`, `writeIndexingBuffer` and
+  `fillSeqNoGaps` do nothing; `acquireLastIndexCommit` and `acquireSafeIndexCommit` read the newest commit at the call,
+  holding nothing but a store reference. Closing closes the reader manager only; nothing depends on it, as readers'
+  open files are registered under the directory's lease. Two stats are approximations until the fork exposes what
+  they need: `segments` is empty (`Engine.getSegmentInfo` is package-private) and completion stats are computed on
+  each call (`CompletionStatsCache` is package-private).
 
 ## Constraints
 

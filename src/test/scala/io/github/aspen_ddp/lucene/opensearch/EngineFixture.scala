@@ -1,12 +1,12 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.AspenDirectory
 import org.apache.logging.log4j.LogManager
 import org.apache.lucene.analysis.standard.StandardAnalyzer
 import org.apache.lucene.document.{Field, NumericDocValuesField, StoredField}
 import org.apache.lucene.index.{Term, TieredMergePolicy}
 import org.apache.lucene.search.IndexSearcher
 import org.apache.lucene.search.similarities.BM25Similarity
+import org.apache.lucene.store.Directory
 import org.opensearch.cluster.ClusterModule
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.unit.TimeValue
@@ -35,12 +35,19 @@ import java.util.stream.Stream
   * checkpoint supplied by `globalCheckpoint` instead of a `ReplicationTracker`. `close` deletes the scratch translog
   * path; the engines and `dir` are the caller's to close
   *
+  * @param dir usually an `AspenDirectory`, or a wrapper over one
   * @param durability the index's `index.translog.durability`
+  * @param settings index settings added to the fixture's own
+  * @param readOnlyReplica wires `config` as a read-only replica's (which needs `index.replication.type` to be
+  *                        `SHARED_STORE` in `settings`)
   */
-final class EngineFixture(dir: AspenDirectory, threadPool: ThreadPool, durability: Translog.Durability,
-                          val provider: AspenTranslogProvider = AspenTranslogProvider()) extends AutoCloseable:
+final class EngineFixture(dir: Directory, threadPool: ThreadPool, durability: Translog.Durability,
+                          val provider: AspenTranslogProvider = AspenTranslogProvider(),
+                          settings: Settings = Settings.EMPTY, readOnlyReplica: Boolean = false)
+    extends AutoCloseable:
   val shard: ShardFixture = ShardFixture(dir, threadPool,
-    Settings.builder().put(IndexSettings.INDEX_TRANSLOG_DURABILITY_SETTING.getKey, durability.name).build())
+    Settings.builder().put(IndexSettings.INDEX_TRANSLOG_DURABILITY_SETTING.getKey, durability.name).put(settings)
+      .build())
 
   /** The global checkpoint the engine sees */
   val globalCheckpoint: AtomicLong = AtomicLong(SequenceNumbers.NO_OPS_PERFORMED)
@@ -78,6 +85,7 @@ final class EngineFixture(dir: AspenDirectory, threadPool: ThreadPool, durabilit
       .primaryTermSupplier(() => primaryTerm.get)
       .tombstoneDocSupplier(EngineFixture.TombstoneDocs)
       .translogProvider(provider)
+      .readOnlyReplica(readOnlyReplica)
       .build()
 
   /** Opens an engine on the shard and recovers it from its translog, as `EngineTestCase.createEngine` does
