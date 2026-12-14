@@ -61,8 +61,9 @@ item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   and starts a new history; for an engine that opens no translog manager of its own (`ReadOnlyEngine`, and the
   `NoOpEngine` of a closed index) it also reads the translog's stats and trims it. Every place OpenSearch read or
   created local translog files goes through it; OpenSearch's own behaviour is the default provider
-  (`LocalTranslogProvider`, which keeps the code those places ran). Plugin providers are allowed only for
-  document-replication `InternalEngine` indices on a local store until item 1, and not with a plugin's custom
+  (`LocalTranslogProvider`, which keeps the code those places ran). Plugin providers are allowed for
+  document-replication and `SHARED_STORE` indices only, and refused (`EngineConfigFactory`) with the remote translog,
+  segment replication (or a remote-store node), pluggable data formats, an ingestion source, or a plugin's custom
   `TranslogDeletionPolicyFactory`, which a plugin provider would ignore. `Store.trimUnsafeCommits(Path)` stays,
   deprecated, beside the new `trimUnsafeCommits(long)`, so the public API stays compatible (`:server:japicmp`).
 - **Remote data location (implemented):** `IndexStorePlugin.DirectoryFactory.isDataRemote(IndexSettings)` (default
@@ -72,8 +73,66 @@ item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   with `IndexDataLocation.REMOTE`, as it already did for searchable snapshot indices, and at node startup the gateway
   (`TransportNodesGatewayStartedShardHelper`) reports such a copy without opening a local Lucene index, which a shard
   in Aspen does not have. Factories that do not override it, OpenSearch's own included, behave as before.
-- **A store shared with the primary (planned, item 1):** a replica mode in which replicas neither commit nor copy files.
-  Needs its own spec.
+- **Shared store type (implemented):** `IndexStorePlugin.DirectoryFactory.isStoreShared(IndexSettings)` (default false)
+  declares that every copy of a shard opened through the factory is the same index; a shared store implies remote data.
+  `Store.isStoreShared()` asks the factory (the `IndexModule` wrapper delegates it). A new replication type,
+  `ReplicationType.SHARED_STORE` (`IndexSettings.isSharedStore()`, `Metadata.isSharedStoreEnabled`), means replicas open
+  that index read-only and receive neither operations nor segment copies. Type and store are validated both ways when
+  `IndexModule` resolves the store type: `SHARED_STORE` on a store that is not shared, a shared store under another
+  type, and `SHARED_STORE` with the remote store (index setting or remote-store node), the remote translog, pluggable
+  data formats or an ingestion source are refused, and a shared factory that does not declare its data remote is a
+  plugin bug (`IllegalStateException`). The cluster default `cluster.indices.replication.strategy` refuses
+  `SHARED_STORE`, since it depends on the store type; remote store migration, which forces `SEGMENT` on new indices,
+  leaves a requested `SHARED_STORE` to fail on the remote store instead. `IndicesService` refuses a `SHARED_STORE` index
+  whose plugins supply no engine factory (`InternalEngineFactory` would open an `IndexWriter` on the primary's index).
+  A replica, and a relocation target until `FINALIZE`, is wired with `EngineConfig.isReadOnlyReplica()`, as under
+  segment replication; `Engine.isReadOnlyReplica()` reports a read-only engine (true for `NRTReplicationEngine`), and
+  `EngineBackedIndexerFactory` closes and refuses an engine that is not one for such a config. Everywhere else
+  `SHARED_STORE` is not segment replication (`isSegRepEnabledOrRemoteNode` and allocation, search-only scaling and
+  migration checks are false for it), it gets no merged-segment warmer, and indices of other types behave as before.
+- **Replicas off the write path (implemented):** keyed on `IndexSettings.isSharedStore()`, following OpenSearch's model
+  for remote-store indices with fencing. `TransportReplicationAction` builds a `ReplicationModeAwareProxy` for a shared
+  store whatever the nodes' attributes; the default mode is `NO_REPLICATION` (global checkpoint and lease syncs, flush,
+  resync, close and block verification never reach replicas), bulk is `NO_REPLICATION` under `Durability.REQUEST` (an
+  operation is acknowledged only after its fenced append) and `PRIMARY_TERM_VALIDATION` under `ASYNC`, and refresh stays
+  `FULL_REPLICATION`, as a refresh is how a replica's read-only engine opens the primary's latest published point. A
+  primary relocation target gets the action's mode like any replica. `ReplicationTracker` counts only the primary as
+  replicated, the relocation target included among the copies that are not: the global checkpoint is the primary's
+  own, a copy is marked in-sync at once without waiting on its local checkpoint, and only the primary's peer-recovery
+  retention lease is current (the assertions that every tracked copy is replicated and holds a lease are relaxed). A
+  primary activating creates its own missing lease, as a remote-store primary does, since leases are not synced to
+  replicas. A replica's primary term bump neither resets its engine nor rolls a translog. Realtime get, multi get and
+  term vectors route to the primary; search idle is off, as replicas see new data only by refreshing on the refresh
+  interval; an operation stale against Lucene is skipped rather than added, as a promoted replica replays the shared
+  translog from a local checkpoint that may be behind its index.
+- **Copy-free recovery (implemented):** `RecoverySourceHandlerFactory` picks `SharedStorePeerRecoverySourceHandler` for
+  replica recovery and primary relocation alike: it waits for the target to be in the routing table, has it open its
+  engine, initiates tracking (in-sync at once) and finalizes, with no phase 1 files, no phase 2 operations, no
+  retention lease for the target and nothing to trim, then asks a replica to refresh, or passes the same forced sync to
+  `IndexShard.relocated` as the hand-off. On the target there is no local recovery or index check (`CheckIndex` takes
+  `write.lock`), no remote segment download or translog check, and the start request carries an empty store metadata
+  snapshot, so nothing takes `write.lock`; `RecoveryTarget` refuses any file or operation request
+  (`IllegalStateException`) rather than delete or rewrite the primary's files, and its finalize neither syncs, rolls,
+  trims nor flushes the translog. The forced sync refreshes the read-only engine instead of starting a replication
+  round, then for a relocation target resets to a writeable engine; segment replication checkpoints are ignored.
+- **Promotion and relocation (implemented):** a promoted replica goes through `resetEngineToGlobalCheckpoint`, which for
+  a shared store neither syncs nor flushes the current engine, reads the global checkpoint from the shared translog
+  through the translog provider, and replays the whole translog above the last commit; the new engine's `IndexWriter`
+  takes `write.lock` before anything writes to the index. In `IndexShard.relocated`, after operations are blocked and
+  before the target is asked to become writeable, a shared-store primary flushes and swaps its engine for a
+  `ReadOnlyEngine` on its newest commit, releasing `write.lock`, so the target takes it without waiting. If the
+  hand-off fails after the release, the source reopens a writeable engine while operations are still blocked, and fails
+  the shard if it cannot (the target took the lock). The target activates with the old primary's context: its own
+  entry becomes the one replicated copy, its local checkpoint there is raised to the global checkpoint it knows of, it
+  creates the lease of its own allocation, and that lease counts as current while the routing table still names the
+  old primary.
+- **No local disk for remote data (implemented):** `StoreStats` gains a local size (`getLocalSizeInBytes()`), the part
+  of the store kept on the node's disk: 0 when `Store.isDataRemote()`, otherwise the full size. It crosses the wire from
+  3.11.0 (an older node's stats read back with the full size) and is not in the REST output, so index stats keep the
+  full size. `InternalClusterInfoService` records the local size as the shard's size, so `DiskThresholdDecider` charges
+  a node nothing for holding or receiving such a shard; node-level watermarks, read from the file system, are
+  unchanged. Searchable snapshot shards (whose factory declares remote data) keep reporting their full size, as their
+  disk use is weighed by `WarmDiskThresholdDecider` against the node's file cache.
 
 ## The translog (implemented)
 
