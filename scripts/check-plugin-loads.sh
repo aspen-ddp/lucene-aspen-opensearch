@@ -15,10 +15,12 @@ version="$(sed -n 's/^[[:space:]]*version[[:space:]]*:=[[:space:]]*"\([^"]*\)".*
 [ -n "$version" ] || { echo "no version := \"...\" found in $here/build.sbt" >&2; exit 2; }
 zip="$here/target/lucene-aspen-opensearch-$version.zip"
 [ -f "$zip" ] || { echo "no $zip: run sbt pluginZip first" >&2; exit 2; }
-dist="$(ls -d "$os"/distribution/archives/linux-tar/build/install/opensearch-* 2>/dev/null | head -1 || true)"
-if [ -z "$dist" ]; then
-  dist="$(ls -d "$os"/build/distribution/local/opensearch-* | head -1)"
-fi
+# The most recently built distribution: localDistro's, or the linux tar's install, whose server jar is newer (the other
+# may be left over from an older build of the fork)
+dist="$(ls -t "$os"/build/distribution/local/opensearch-*/lib/opensearch-[0-9]*.jar \
+  "$os"/distribution/archives/linux-tar/build/install/opensearch-*/lib/opensearch-[0-9]*.jar 2>/dev/null \
+  | head -1 | sed 's:/lib/[^/]*$::' || true)"
+[ -n "$dist" ] || { echo "no local distribution in $os: run ./gradlew localDistro there" >&2; exit 2; }
 
 # Fixed ports, checked free first: a node already on them (another run's, or anything else) would answer the health
 # check below, or make this node fail to bind
