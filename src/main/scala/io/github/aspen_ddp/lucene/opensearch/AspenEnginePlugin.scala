@@ -1,22 +1,84 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import org.opensearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata}
-import org.opensearch.common.settings.Setting
+import io.github.aspen_ddp.aspen.cmdline.ClientSession
+import org.opensearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata, IndexNameExpressionResolver}
+import org.opensearch.cluster.service.ClusterService
+import org.opensearch.common.settings.{Setting, Settings}
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry
+import org.opensearch.core.xcontent.NamedXContentRegistry
+import org.opensearch.env.{Environment, NodeEnvironment}
 import org.opensearch.index.{IndexModule, IndexSettings}
 import org.opensearch.index.shard.IndexSettingProvider
 import org.opensearch.index.translog.TranslogProvider
-import org.opensearch.plugins.{EnginePlugin, Plugin}
+import org.opensearch.plugins.{EnginePlugin, IndexStorePlugin, Plugin}
+import org.opensearch.repositories.RepositoriesService
+import org.opensearch.script.ScriptService
+import org.opensearch.threadpool.ThreadPool
+import org.opensearch.transport.client.Client
+import org.opensearch.watcher.ResourceWatcherService
 
+import java.util.concurrent.{Executors, ThreadFactory}
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.function.Supplier
 import java.util.{Collections, Optional}
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
-/** Supplies the Aspen translog to indices with `index.aspen.enabled`. The engine is OpenSearch's own `InternalEngine`.
-  * See "`AspenEnginePlugin` and its setting" in docs/superpowers/specs/2026-12-13-translog-provider-design.md
+/** Supplies the Aspen translog and the `aspen` store type to indices with `index.aspen.enabled`. The engine is
+  * OpenSearch's own `InternalEngine`. See "`AspenEnginePlugin` and its setting" in
+  * docs/superpowers/specs/2026-12-13-translog-provider-design.md and "Plugin shape" in
+  * docs/superpowers/specs/2026-12-13-store-plugin-design.md
   */
-class AspenEnginePlugin extends Plugin with EnginePlugin:
+class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
   LinkageCheck.run()
 
+  /** The node's Aspen client, set once by `createComponents`; `None` on a node without `aspen.client.config` */
+  @volatile private var aspenNode: Option[AspenNode] = None
+
   override def getSettings: java.util.List[Setting[?]] =
-    Collections.singletonList[Setting[?]](AspenEnginePlugin.Enabled)
+    (AspenEnginePlugin.Enabled +: AspenNodeSettings.all).asJava
+
+  override def createComponents(client: Client, clusterService: ClusterService, threadPool: ThreadPool,
+                                resourceWatcherService: ResourceWatcherService, scriptService: ScriptService,
+                                xContentRegistry: NamedXContentRegistry, environment: Environment,
+                                nodeEnvironment: NodeEnvironment, namedWriteableRegistry: NamedWriteableRegistry,
+                                indexNameExpressionResolver: IndexNameExpressionResolver,
+                                repositoriesServiceSupplier: Supplier[RepositoriesService])
+      : java.util.Collection[Object] =
+    aspenNode = newAspenNode(environment.settings, environment, nodeEnvironment.nodeId)
+    Collections.emptyList[Object]()
+
+  /** The node's Aspen client and shard index configuration, or `None` when `aspen.client.config` is empty. Opens the
+    * client as Aspen's command-line client does, from the client config file (relative to the node's config directory),
+    * and fails node startup if it cannot. Tests override it to use an in-memory Aspen system's client
+    */
+  protected def newAspenNode(settings: Settings, environment: Environment, nodeId: String): Option[AspenNode] =
+    val configFile = AspenNodeSettings.ClientConfig.get(settings)
+    if configFile.isEmpty then
+      None
+    else
+      val config = AspenNodeSettings.indexConfig(settings)
+      val path = os.Path(environment.configDir.resolve(configFile).toAbsolutePath.normalize)
+      val (client, network, _) = ClientSession.createAspenClient(ClientSession.open(path, None))
+      val executor = Executors.newCachedThreadPool(AspenEnginePlugin.daemonThreads(s"aspen-node[$nodeId]"))
+      val release = () =>
+        Try(client.shutdown())
+        Try(network.shutdown(1.second))
+        Try(executor.shutdown())
+        ()
+      Some(new AspenNode(client, config, AspenNode.directoryOptions(nodeId), release)(
+        using ExecutionContext.fromExecutorService(executor)))
+
+  /** The `aspen` store type: an `AspenDirectory` per shard over the node's client */
+  override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
+    Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenStoreSettings.StoreType,
+      AspenDirectoryFactory(() => aspenNode))
+
+  /** Releases the node's Aspen client, best-effort: nothing depends on it (crash-only) */
+  override def close(): Unit =
+    aspenNode.foreach(_.close())
 
   /** Makes `index.aspen.enabled` select the `aspen` store type, see `AspenStoreSettings` */
   override def getAdditionalIndexSettingProviders: java.util.Collection[IndexSettingProvider] =
@@ -40,6 +102,15 @@ class AspenEnginePlugin extends Plugin with EnginePlugin:
       Optional.empty[TranslogProvider]()
 
 object AspenEnginePlugin:
+  /** Daemon threads, so the node's Aspen work never holds the JVM up */
+  private def daemonThreads(prefix: String): ThreadFactory = new ThreadFactory:
+    private val count = AtomicInteger()
+
+    override def newThread(r: Runnable): Thread =
+      val t = new Thread(r, s"$prefix-${count.incrementAndGet()}")
+      t.setDaemon(true)
+      t
+
   val ReplicasMessage: String =
     "index.aspen.enabled requires index.number_of_replicas = 0: replicas of Aspen indices are not supported yet"
   val ResizeMessage: String = "an index.aspen.enabled index cannot be the target of shrink, split or clone yet"

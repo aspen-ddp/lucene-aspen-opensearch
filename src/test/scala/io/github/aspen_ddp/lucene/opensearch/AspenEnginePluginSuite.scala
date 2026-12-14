@@ -74,7 +74,7 @@ class AspenEnginePluginSuite extends AnyFunSuite:
 
   test("IndexScopedSettings validation refuses replicas for an Aspen index"):
     val registered = new JHashSet[Setting[?]](IndexScopedSettings.BUILT_IN_INDEX_SETTINGS)
-    registered.addAll(plugin.getSettings)
+    plugin.getSettings.forEach(s => if s.hasIndexScope then registered.add(s))
     val scoped = new IndexScopedSettings(Settings.EMPTY, registered)
     intercept[IllegalArgumentException](scoped.validate(settings(true, 1), true))
     scoped.validate(settings(true, 0), true)

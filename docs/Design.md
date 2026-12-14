@@ -8,8 +8,9 @@ where they and this document differ, this document and the code are current.
 **Status:** the translog is implemented: the fork's translog provider, `AspenEnginePlugin`, `AspenTranslogProvider`
 and `AspenTranslogManager`, tested at the engine level on an in-memory Aspen system, crash and takeover included. It
 was specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising
-`2026-12-12-opensearch-translog-design.md`. The store plugin, copy-free replicas and fast failover are planned, outlined
-below and in `Todo.txt` (items 1 to 3).
+`2026-12-12-opensearch-translog-design.md`. The store plugin is partly implemented (the `aspen` store type, the node's
+client and a directory per shard; index deletion and allocation are planned); copy-free replicas and fast failover are
+planned, outlined below and in `Todo.txt` (items 1 to 3).
 
 ## What it is
 
@@ -37,7 +38,7 @@ How lucene-aspen's parts map onto OpenSearch's:
 | OpenSearch | Route B |
 |---|---|
 | local translog, or remote translog in an object store | `AspenTranslogManager` over an `AspenLog` |
-| shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard on a shared Aspen index (planned) |
+| shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard on a shared Aspen index |
 | segment replication: replicas copy each refresh's new files | replicas open each published refresh in place through `AspenNrtReaderManager`, at the primary's refresh cadence (about a second), without committing that often (planned) |
 | hot tier (local disk) | lucene-aspen's mirror mode: a local copy of each commit read through `MMapDirectory` |
 | warm tier (remote data, cached on disk) | lucene-aspen's remote mode: block reads from Aspen through a block cache (no on-disk tier yet) |
@@ -239,12 +240,51 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   tragic exception, which fails the engine so it cannot flush; the new engine sees none of it.
 - No work-arounds: no reflection and no local translog files, through the fork's translog provider.
 
-## The store plugin (planned)
+## The store plugin (partly implemented)
 
 An `IndexStorePlugin` whose directory factory returns an `AspenDirectory` per shard, enabled by the same index setting
 as the engine; one `AspenClient` per node from node settings; a fixed mapping from shard (index UUID, shard number) to
-Aspen index, created at the shard's first allocation and deleted with the OpenSearch index. Relocation and restarts
-reopen the index and replay the translog instead of copying files. See `Todo.txt` item 1.
+Aspen index, created at the shard's first allocation and deleted with the OpenSearch index (deletion **planned**).
+Relocation and restarts reopen the index and replay the translog instead of copying files. See `Todo.txt` item 1 and
+`docs/superpowers/specs/2026-12-13-store-plugin-design.md`.
+
+- **Store type (implemented).** `AspenEnginePlugin` is also the `IndexStorePlugin`, with one directory factory,
+  `AspenDirectoryFactory`, under `index.store.type: aspen`. An `IndexSettingProvider` adds `index.store.type: aspen` to
+  a new index with `index.aspen.enabled: true` and no store type; `onIndexModule` refuses the two settings disagreeing,
+  either way (`AspenStoreSettings`).
+- **Node settings (implemented).** All node-scoped, not dynamic (`AspenNodeSettings`):
+  - `aspen.client.config`: path of an Aspen client config file, as Aspen's command-line client takes; relative paths
+    resolve against the node's config directory. Empty (the default): the node has no Aspen client.
+  - `aspen.index.metadata_allocator`, `aspen.index.content_allocator`: the allocators new shard indexes are created
+    on, as `pool:<uuid>` or `group:<uuid>`. Required when `aspen.client.config` is set: a missing or malformed value
+    fails node startup, naming the setting.
+  - `aspen.index.chunk_size`: new shard indexes' chunk size, default `8mb` (`IndexConfig`'s default).
+
+  Operational requirement: every node that may host Aspen shards, or be elected cluster manager, needs these settings,
+  with the same allocators.
+- **One client per node (implemented).** `createComponents` opens the client once, if `aspen.client.config` is set,
+  as Aspen's command-line client does (`ClientSession.open` then `ClientSession.createAspenClient`: it fetches the
+  bootstrap config, so node startup fails if Aspen cannot be reached then). It is held in an `AspenNode` with the shard
+  index configuration, the directory options and a dedicated pool of daemon threads (a cached pool, as lucene-aspen's
+  blocking calls must not starve the context their callbacks need) that is the directories' `ExecutionContext`.
+  Crash-only: `Plugin.close` releases the client, its network and the pool best-effort, and nothing depends on it.
+  `newAspenNode` is the overridable factory method tests replace to use an in-memory Aspen system's client.
+- **Shard to Aspen index (implemented).** Each shard's Aspen index is named `opensearch/<index UUID>/<shard number>`
+  in lucene-aspen's registry namespace; an index UUID is never reused, so names never collide across an index's
+  lifetime or across clusters sharing an Aspen system. `newDirectory` opens the index, creates it on `NoSuchIndex`,
+  opens again if the create loses a race (`IndexNameInUse`), and returns `AspenDirectory.open(index, options)`. It
+  never wipes: whether a shard is new or restarting is OpenSearch's recovery's call (`StoreRecovery` cleans an existing
+  index on an `EMPTY_STORE` recovery). It runs on the cluster applier thread; each Aspen step is bounded by
+  `ioTimeout`. Failures are `IOException`s; on a node without `aspen.client.config` it fails the shard with an
+  `IllegalStateException` naming the setting. `newFSDirectory` is unsupported for this store type.
+- **Directory options (implemented).** lucene-aspen's defaults, with `holder` the node id (`NodeEnvironment.nodeId()`),
+  so leases name the node, and `lockWait = leaseExpiry + leaseRenewInterval` (35 s): after a crash, the node's old
+  lease holds `write.lock` until it expires, and a restarted node recovering its shards within that time waits it out
+  in `obtainLock` instead of failing allocations until OpenSearch's retries (`index.allocation.max_retries`) run out.
+- **Remote data (implemented).** `AspenDirectoryFactory.isDataRemote` is true, through the fork's extension point
+  (above), so the shard's state is persisted as `REMOTE` and a restarted node does not look for a local Lucene index.
+- **Planned:** deleting a shard's Aspen index with its OpenSearch index (by the elected cluster manager), placing Aspen
+  shards only on nodes with a client (an allocation decider), and the end-to-end tests on a test cluster.
 
 ## Copy-free replicas and promotion (planned)
 
