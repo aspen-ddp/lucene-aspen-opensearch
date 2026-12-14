@@ -23,9 +23,6 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
     assert(r.get("index.store.type") == "aspen")
     assert(r.size == 1)
 
-  test("the provider adds store type aspen when enabled and the type is empty"):
-    assert(provided(settings(true, Some(""))).get("index.store.type") == "aspen")
-
   test("the provider adds nothing when disabled or when a type is given"):
     assert(provided(settings(false, None)).isEmpty)
     assert(provided(settings(true, Some("niofs"))).isEmpty)
@@ -37,10 +34,19 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
     AspenStoreSettings.check(settings(false, Some("")))
     AspenStoreSettings.check(settings(false, Some("fs")))
 
-  test("check refuses enabled with an empty or no store type in final settings, where the provider was overridden"):
-    for t <- Seq(None, Some("")) do
-      val e = intercept[IllegalArgumentException](AspenStoreSettings.check(settings(true, t)))
-      assert(e.getMessage == AspenStoreSettings.EnabledWithoutStoreMessage, t)
+  test("check refuses enabled with an explicitly empty store type, which overrode the provider's value"):
+    val e = intercept[IllegalArgumentException](AspenStoreSettings.check(settings(true, Some(""))))
+    assert(e.getMessage == AspenStoreSettings.EnabledWithEmptyStoreMessage)
+
+  test("check accepts enabled with no store type: template validation runs without the providers"):
+    AspenStoreSettings.check(settings(true, None))
+
+  test("the provider refuses enabled with an explicitly empty store type in the request or a template"):
+    val e = intercept[IllegalArgumentException](provided(settings(true, Some(""))))
+    assert(e.getMessage == AspenStoreSettings.EnabledWithEmptyStoreMessage)
+    val withNull = Settings.builder().put(settings(true, None)).putNull("index.store.type").build()
+    val n = intercept[IllegalArgumentException](provided(withNull))
+    assert(n.getMessage == AspenStoreSettings.EnabledWithEmptyStoreMessage)
 
   test("check refuses enabled with another store type"):
     val e = intercept[IllegalArgumentException](AspenStoreSettings.check(settings(true, Some("fs"))))

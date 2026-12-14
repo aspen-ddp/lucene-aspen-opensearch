@@ -254,11 +254,14 @@ replicas exist (`Todo.txt` item 1). See `docs/superpowers/specs/2026-12-13-store
 
 - **Store type (implemented).** `AspenEnginePlugin` is also the `IndexStorePlugin`, with one directory factory,
   `AspenDirectoryFactory`, under `index.store.type: aspen`. An `IndexSettingProvider` adds `index.store.type: aspen` to
-  a new index with `index.aspen.enabled: true` and no store type (an empty one counts as none); `onIndexModule`
-  refuses the two settings disagreeing, either way (`AspenStoreSettings`). It sees the index's final settings, in which
-  OpenSearch puts the request's and templates' settings over the providers', so an Aspen index whose final store type
-  is empty or unset is one whose request or template overrode the provider's value (an explicit `""` or `null`), and
-  would get OpenSearch's default file system store: it is refused too.
+  a new index with `index.aspen.enabled: true` and no store type; `onIndexModule` refuses the two settings
+  disagreeing, either way (`AspenStoreSettings`). OpenSearch puts the request's and templates' settings over the
+  providers', so an explicit empty or `null` `index.store.type` would override the provider's value and give an Aspen
+  index OpenSearch's default file system store: the provider refuses it (it sees the request's and templates' settings
+  before they are merged), and so does `onIndexModule`. An unset store type passes `onIndexModule`: index template
+  validation (legacy, component and composable templates) builds a temporary index from the template's settings alone,
+  without the providers, so a template may enable Aspen without naming the store type, and the provider fills it in
+  when an index is created from it.
 - **Node settings (implemented).** All node-scoped, not dynamic (`AspenNodeSettings`):
   - `aspen.client.config`: path of an Aspen client config file, as Aspen's command-line client takes, under the
     node's config directory: relative paths resolve against it, and a path outside it (absolute, or escaping it with

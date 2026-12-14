@@ -5,7 +5,7 @@ import org.opensearch.index.IndexModule
 import org.opensearch.index.shard.IndexSettingProvider
 
 /** Selects and validates the `aspen` store type: `index.aspen.enabled` implies `index.store.type = aspen`, and the two
-  * must agree. An empty `index.store.type` counts as unset
+  * must agree. An unset `index.store.type` is filled in by the provider; an explicitly empty one is refused
   */
 object AspenStoreSettings:
   val StoreType = "aspen"
@@ -13,33 +13,44 @@ object AspenStoreSettings:
   val EnabledWithOtherStoreMessage: String = "index.aspen.enabled requires index.store.type = aspen (or unset), not %s"
   val StoreWithoutEnabledMessage: String = "index.store.type = aspen requires index.aspen.enabled = true"
 
-  /** The message `check` fails with for an Aspen index whose final settings have no store type: one the provider's
-    * value was overridden for, by an explicit empty or null `index.store.type` in the request or a template
+  /** For an Aspen index whose request or templates set `index.store.type` to an empty value or null: OpenSearch puts
+    * the request's and templates' settings over the providers', so that value would override the provider's `aspen`
+    * and give the index a local file system store
     */
-  val EnabledWithoutStoreMessage: String = "index.aspen.enabled requires index.store.type = aspen: it was set to an " +
-    "empty value or null, which would give the index a local file system store"
+  val EnabledWithEmptyStoreMessage: String = "index.aspen.enabled requires index.store.type = aspen (or unset): it " +
+    "was set to an empty value or null, which would give the index a local file system store"
 
-  /** Adds `index.store.type: aspen` to an index that enables Aspen and names no store type, or an empty one */
+  /** Whether `settings` hold `index.store.type` explicitly with an empty value or null */
+  private def emptyStoreType(settings: Settings): Boolean =
+    settings.keySet.contains(IndexModule.INDEX_STORE_TYPE_SETTING.getKey) &&
+      IndexModule.INDEX_STORE_TYPE_SETTING.get(settings).isEmpty
+
+  /** Adds `index.store.type: aspen` to a new index that enables Aspen and names no store type. One that names an empty
+    * store type is refused here, where the request's and templates' settings are seen before they override this value
+    */
   val provider: IndexSettingProvider = new IndexSettingProvider:
     override def getAdditionalIndexSettings(indexName: String, isDataStreamIndex: Boolean,
                                             templateAndRequestSettings: Settings): Settings =
-      if AspenEnginePlugin.Enabled.get(templateAndRequestSettings) &&
-        IndexModule.INDEX_STORE_TYPE_SETTING.get(templateAndRequestSettings).isEmpty then
-        Settings.builder().put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey, StoreType).build()
-      else
+      if !AspenEnginePlugin.Enabled.get(templateAndRequestSettings) then
         Settings.EMPTY
+      else if emptyStoreType(templateAndRequestSettings) then
+        throw new IllegalArgumentException(EnabledWithEmptyStoreMessage)
+      else if IndexModule.INDEX_STORE_TYPE_SETTING.exists(templateAndRequestSettings) then
+        Settings.EMPTY
+      else
+        Settings.builder().put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey, StoreType).build()
 
-  /** Throws unless `index.aspen.enabled` and `index.store.type` agree, in an index's final settings (as
-    * `onIndexModule` has them): the provider has run, so an Aspen index without a store type, or with an empty one, is
-    * one whose request or template overrode the provider's value (OpenSearch puts the request's and templates' settings
-    * over the providers'), and OpenSearch would give it its default file system store
+  /** Throws unless `index.aspen.enabled` and `index.store.type` agree, in the settings `onIndexModule` sees. For a new
+    * index those are its final settings, with the provider's value; an index template's validation builds a temporary
+    * index from the template's settings alone, without the providers, so an unset store type is accepted (the provider
+    * fills it in when an index is created from the template), while an explicitly empty one is refused as above
     */
   def check(settings: Settings): Unit =
     val enabled = AspenEnginePlugin.Enabled.get(settings)
     val storeType = IndexModule.INDEX_STORE_TYPE_SETTING.get(settings)
-    if enabled && storeType.isEmpty then
-      throw new IllegalArgumentException(EnabledWithoutStoreMessage)
-    if enabled && storeType != StoreType then
+    if enabled && emptyStoreType(settings) then
+      throw new IllegalArgumentException(EnabledWithEmptyStoreMessage)
+    if enabled && storeType.nonEmpty && storeType != StoreType then
       throw new IllegalArgumentException(EnabledWithOtherStoreMessage.format(storeType))
     if !enabled && storeType == StoreType then
       throw new IllegalArgumentException(StoreWithoutEnabledMessage)

@@ -1,8 +1,10 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
+import org.opensearch.action.admin.indices.template.put.PutComposableIndexTemplateAction
 import org.opensearch.action.index.IndexRequest
 import org.opensearch.action.support.WriteRequest
+import org.opensearch.cluster.metadata.{ComposableIndexTemplate, Template}
 import org.opensearch.common.settings.Settings
 import org.opensearch.index.query.QueryBuilders
 
@@ -54,6 +56,26 @@ class AspenClusterSuite extends AspenOpenSearchSuite:
         for path <- paths do
           withClue(s"shard $shard's local index directory on ${cluster.nodeName(owner)}: "):
             filesUnder(path.resolve("index")) shouldBe empty
+      succeed
+
+  atest("an index template may enable Aspen without naming the store type, and its indices get the aspen store"):
+    withCluster(1): cluster =>
+      val templateSettings = Settings.builder()
+        .put("index.number_of_shards", 1)
+        .put("index.number_of_replicas", 0)
+        .put(AspenEnginePlugin.Enabled.getKey, true)
+        .build()
+      val composable = new ComposableIndexTemplate(java.util.List.of("composable-*"),
+        new Template(templateSettings, null, null), null, null, null, null)
+      cluster.client().execute(PutComposableIndexTemplateAction.INSTANCE,
+        new PutComposableIndexTemplateAction.Request("aspen-composable").indexTemplate(composable)).get()
+      cluster.client().admin().indices().preparePutTemplate("aspen-legacy")
+        .setPatterns(java.util.List.of("legacy-*")).setSettings(templateSettings).get()
+      for index <- Seq("composable-1", "legacy-1") do
+        cluster.client().admin().indices().prepareCreate(index).get()
+        cluster.waitForGreen(index)
+        withClue(index):
+          storeType(cluster, index) shouldBe AspenStoreSettings.StoreType
       succeed
 
   atest("documents indexed into an Aspen index are found by search and get after a refresh"):
