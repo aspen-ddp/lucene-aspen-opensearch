@@ -13,7 +13,9 @@ was specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`
 `AspenDirectory` per shard, restarts and index deletion, tested on an in-process cluster over an in-memory Aspen
 system and run against a real one (`scripts/check-plugin-aspen.sh`). Copy-free replicas, promotion and relocation are
 implemented, as specified in `docs/superpowers/specs/2026-12-14-copy-free-replicas-design.md` (see "Copy-free replicas,
-promotion and relocation"), tested on the in-process cluster. Fast failover is planned (`Todo.txt` item 2).
+promotion and relocation"), tested on the in-process cluster and run with a replica against a real Aspen system. They
+make this a different replication model from OpenSearch's own, described for operators in "A different replication
+model". Fast failover is planned (`Todo.txt` item 1).
 
 ## What it is
 
@@ -42,11 +44,76 @@ How lucene-aspen's parts map onto OpenSearch's:
 |---|---|
 | local translog, or remote translog in an object store | `AspenTranslogManager` over an `AspenLog` |
 | shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard (the store plugin), on an Aspen index replicas open in place instead of copying it |
-| segment replication: replicas copy each refresh's new files | replicas open each published refresh in place through `AspenNrtReaderManager`, at the primary's refresh cadence (about a second), without committing that often |
+| document replication (replicas re-index each operation) or segment replication (replicas copy each refresh's new files) | the `SHARED_STORE` replication type: replicas receive no operations and copy no files; they open each published refresh in place through `AspenNrtReaderManager`, polling at the refresh interval (1 s by default), without the primary committing that often |
 | hot tier (local disk) | lucene-aspen's mirror mode: a local copy of each commit read through `MMapDirectory` |
 | warm tier (remote data, cached on disk) | lucene-aspen's remote mode: block reads from Aspen through a block cache (no on-disk tier yet) |
 | remote store fence (conditional writes) | lucene-aspen's `write.lock` fence, which every writer transaction and log append checks |
-| replica promotion in seconds | a takeover of `write.lock` and a translog replay; today it waits up to `leaseExpiry` (30 s) for a crashed primary |
+| replica promotion in seconds | a replica promoted with no data copy: it takes `write.lock` on the index it already reads and replays the shared translog; today it waits up to `leaseExpiry` (30 s) for a crashed primary |
+| relocation: the target copies the shard, then takes over | a copy-free hand-off: the source releases `write.lock`, the target takes it and replays the little the translog holds past the source's flush |
+
+## A different replication model
+
+Copy-free shards are a departure from how OpenSearch stores and replicates shards, and operators who know its document
+and segment replication should not assume their rules carry over. In stock OpenSearch each copy of a shard, primary or
+replica, is a full copy of its data on its node's disk; replicas are how the data survives a lost node; and every
+recovery and move copies data or operations between nodes. Here a shard's data exists once, in Aspen, and
+every copy of the shard (the primary, each replica, a relocation target) opens that one index. The settings and APIs
+are OpenSearch's own, but this changes what several of them mean. The README's "How this differs from OpenSearch's
+replication model" is the operators' summary; this section gives each difference, why Aspen allows it, and what stays
+as in OpenSearch. The mode is OpenSearch's replication type `SHARED_STORE` (fork section), which the plugin selects for
+every `index.aspen.enabled` index and requires of it (indices created before it must be reindexed).
+
+- **One copy of the data.** Each shard is one Aspen index (`opensearch/<index UUID>/<shard>`), stored redundantly by
+  Aspen across its own hosts, under its allocators' replication; a node keeps only the shard's small `_state` on its
+  disk. Durability, and protection from disk and host loss, is Aspen's job, not the replicas'. So losing every
+  OpenSearch node loses no acknowledged write (with `Durability.REQUEST`), and a red shard (no copy serving) means the
+  data is unreachable through OpenSearch until a copy is allocated, not that it is lost.
+- **`number_of_replicas` adds readers, not copies.** A replica opens the primary's index read-only
+  (`AspenReplicaEngine`) and serves searches from it, and stands by to take over. It adds search capacity and faster
+  failover (a replica is already open on the index), and no durability: with replicas or without, there is one copy.
+  Aspen allows this because any number of readers on any hosts can read an index while its one fenced writer changes
+  it, each holding the files it reads under its own lease.
+- **Writes are acknowledged by the primary alone.** Replicas receive no operations: bulk is not replicated under
+  `Durability.REQUEST`, and validates only the primary term under `ASYNC` (fork section, "Replicas off the write
+  path"). Under `REQUEST` an acknowledged write is a fenced `AspenLog` append, durable in Aspen, so a replica would add
+  nothing. A slow or failing replica therefore never slows or fails writes, and the global checkpoint is the primary's
+  own.
+- **Replicas catch up by polling.** The primary publishes each refresh to Aspen (`AspenNrtPublisher`); a replica checks
+  for a new one at each refresh interval and opens it, copying nothing (see "Polling and lag"). A write with
+  `refresh=true` or `wait_for` is visible on the primary when acknowledged and on replicas at their next poll, up to one
+  refresh interval later, as under segment replication; realtime get, multi get and term vectors go to the primary, so
+  they see every acknowledged write. There is no replication lag statistic or backpressure yet: a replica that cannot
+  reach Aspen keeps serving its last point.
+- **Losing the primary's node.** The cluster manager promotes a replica, which takes the index's `write.lock` on the
+  directory it already has open and replays the shared translog above the last commit (see "Promotion"): no data is
+  copied, and every acknowledged write is kept. Until `Todo.txt` item 1, a crashed primary's lock is taken only once its
+  lease lapses (30 s by default), during which the shard takes no writes; searches keep being served. With no replica,
+  the shard stays red until its node returns, as in stock OpenSearch (allocating it on any node is also item 1).
+- **Losing a replica's node.** Nothing is rebuilt: there is no data to copy. A new replica is placed at once on any
+  eligible node and opens the index. OpenSearch's delay for a node that left
+  (`index.unassigned.node_left.delayed_timeout`), which lets a restarting node reuse its local copy, does not apply, and
+  an explicit value is ignored for these indices (fork section, "Replica allocation for shared stores").
+- **Moving a shard hands over the serving role.** A relocation (reroute `move`, an allocation filter, rebalancing,
+  awareness) starts the target as a replica of the same index, then hands the writer role over: the source releases
+  `write.lock`, the target takes it (see "Relocation"). Writes pause briefly and are retried, not failed. Aspen places
+  the data itself, on its own hosts; draining a node with `cluster.routing.allocation.exclude.*` moves no data, and a
+  shard's move takes about the same few seconds whatever its size.
+- **No local disk.** Aspen shards report no local size to the cluster info, so disk-based allocation charges no node
+  for holding or receiving them (see "Allocation"); the node-level watermarks still apply, since other indices use the
+  node's disk. Index and shard stats still report each shard's full size: its index's size in Aspen, before Aspen's own
+  replication.
+- **Replicas are not backups.** They read the same data, so a deleted index, a bad mapping change or anything else
+  written to the primary is on every replica at once, as with any replication, and there is no second copy to fall
+  back on for Aspen's own failures. Protect data with Aspen's redundancy (its pools' replication) and OpenSearch
+  snapshots, which read the primary's commits through OpenSearch's own snapshot code
+  (`scripts/check-plugin-aspen.sh` takes one into a file system repository).
+
+What stays as in OpenSearch: shard allocation and its filters (`index.routing.allocation.*`,
+`cluster.routing.allocation.*`), allocation awareness, the same-shard rule (a primary and its replicas on different
+nodes, so a replica is a standby on another node), snapshots, and the cluster health colours. The colours keep their
+definitions, with these meanings: green, every copy assigned; yellow, a replica unassigned, which costs search
+capacity and failover time, not durability; red, a primary unassigned, so the shard serves nothing, though its data in
+Aspen is intact.
 
 ## OpenSearch fork
 
@@ -55,7 +122,7 @@ Route B needs seams OpenSearch keeps from plugins: on stock OpenSearch the trans
 local translog file, and copy-free replicas could not be built cleanly at all. Changes to OpenSearch are made on its
 branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
 OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
-item 4). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+item 3). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
 
 - **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
   a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,
@@ -170,8 +237,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
 - The engine is OpenSearch's own `InternalEngine`. `AspenEnginePlugin` returns an `AspenTranslogProvider` when the final
   index setting enabling Aspen is set; the provider creates an `AspenTranslogManager` for the shard's `AspenDirectory`,
   reads the global checkpoint through a read-only view of the log (no `write.lock` needed), and starts a new history by
-  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. Until item 1
-  lands, the plugin refuses resize for these indices (replicas are accepted, see below; their engine is
+  taking `write.lock` briefly, writing a global-checkpoint record and trimming everything before it. The plugin
+  refuses resize for these indices (replicas are accepted, see below; their engine is
   `AspenReplicaEngine`).
 - `AspenEnginePlugin` and its setting. `index.aspen.enabled` (boolean, default false, `IndexScope` and `Final`: an index
   never switches storage) is registered by `getSettings`; `getTranslogProvider` returns an `AspenTranslogProvider` when
@@ -540,18 +607,24 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   `build.sbt` now keeps it.
 - **A real Aspen system (implemented).** `scripts/check-plugin-aspen.sh <opensearch-checkout> <aspen-checkout>`
   bootstraps a one-host Aspen system with the Aspen checkout's `aspen` launcher (ports 47750 UDP, 47751 and 47752
-  TCP, away from Aspen's defaults), creates a replicated pool for shard indexes, installs the plugin zip into a copy of
-  the fork's local distribution and starts a node (ports 19210 and 19310) with `aspen.client.config` (the bootstrap's
-  client config, copied into the node's config directory) and both allocators set to the pool. It then creates an
-  `index.aspen.enabled` index (two shards), checks the `aspen` store type, indexes and searches a document, checks
-  that no local `index` or `translog` directory exists under the shard paths, checks that quiche is loaded (and reports
-  epoll and zstd-jni), deletes the index, waits for its `aspen_deletions` entry to appear in the cluster state API
-  (or for the cleaner's `deleted the Aspen indexes of index [<uuid>]` log line, should the deletion finish between
-  two polls) and then to go, and requires that log line; it fails if the index's UUID could not be read, as every
-  check matching on it would then pass vacuously. It fails on any `Denied` or
-  `SecurityException` in the node's logs. It refuses to start if any of its ports is in use (an Aspen host or node
-  there is someone else's), keeps everything in a temporary directory, and stops both processes on exit. Run it after
-  `sbt pluginZip` and after any change to the client path, the policy or dependencies.
+  TCP, away from Aspen's defaults), creates a replicated pool for shard indexes, installs the plugin zip into two copies
+  of the fork's local distribution and starts two nodes, a cluster manager (ports 19210 and 19310) and a data node
+  (19211 and 19311), each with `aspen.client.config` (the bootstrap's client config, copied into the node's config
+  directory) and both allocators set to the pool. It then creates an `index.aspen.enabled` index (two shards, one
+  replica), waits for green, checks the `aspen` store type and the `SHARED_STORE` replication type, indexes and
+  searches documents, and requires a search with `preference=_replica` to find as many as one with
+  `preference=_primary` within 10 s of a `refresh=true` bulk request (the replicas catch up by polling Aspen; a run
+  took about half a second). It checks that no local `index` or `translog` directory exists under either node's shard
+  paths, takes a snapshot of the index into a file system repository (`path.repo`) and requires it to succeed with no
+  failed shard, checks that quiche is loaded (and reports epoll and zstd-jni), deletes the index, waits for its
+  `aspen_deletions` entry to appear in the cluster state API (or for the cleaner's `deleted the Aspen indexes of index
+  [<uuid>]` log line, should the deletion finish between two polls) and then to go, and requires that log line; it
+  fails if the index's UUID could not be read, as every check matching on it would then pass vacuously. It fails on any
+  `Denied` or `SecurityException` in either node's logs. It refuses to start if any of its ports is in use (an Aspen
+  host or node there is someone else's), keeps everything in a temporary directory, and stops every process on exit.
+  Like `check-plugin-loads.sh`, it uses whichever local distribution of the fork was built last (`localDistro`'s, or
+  the linux tar's install), judged by its server jar, so a stale one left by an older build is not picked. Run it
+  after `sbt pluginZip` and after any change to the client path, the policy or dependencies.
 - **Operational requirements.**
   - Every node of the cluster runs the plugin, whether or not it hosts Aspen shards: the `aspen_deletions` custom is
     part of the cluster state on the wire, and a node without the plugin cannot read it.
@@ -586,7 +659,8 @@ Every copy of a shard is the one Aspen index. Aspen indices use the fork's `SHAR
 and copies no files. A promoted replica takes `write.lock` on the directory it already has open, replays the shared
 translog above the last commit and becomes the primary; a relocation hands the writer role from source to target the
 same way, without waiting. Specified in docs/superpowers/specs/2026-12-14-copy-free-replicas-design.md; failover
-without waiting for the old primary's lease is `Todo.txt` item 2.
+without waiting for the old primary's lease is `Todo.txt` item 1. "A different replication model" gives the operators'
+account of what this changes.
 
 - **The primary publishes each refresh (implemented).** `AspenPrimaryEngine` extends `InternalEngine` (as the fork's
   `IngestionEngine` does) and adds a refresh listener to the internal reader manager (`getReferenceManager(INTERNAL)`).
@@ -719,15 +793,14 @@ without waiting for the old primary's lease is `Todo.txt` item 2.
   replaced by promotion after its lease.
 - **Known limitations.**
   - Failover waits for the old primary's lease: a crashed primary's `write.lock` can be taken only once its lease
-    expires (30 s by default), during which the shard takes no writes (`Todo.txt` item 2).
+    expires (30 s by default), during which the shard takes no writes (`Todo.txt` item 1).
   - Replicas lag the primary by up to one refresh interval (plus the publish and the reader open), and a write with
     `refresh=true` or `wait_for` is not yet visible on replicas when it is acknowledged.
   - An explicit `index.unassigned.node_left.delayed_timeout` is ignored for `SHARED_STORE` indices: the fork never
     delays their replicas, as no node keeps data to come back for.
   - Each replica shard reads Aspen once per refresh interval, even when nothing changed (Key trade-offs).
-  - The operator-facing account of how this replication model differs from OpenSearch's (what replicas, promotion,
-    relocation and allocation settings mean for a `SHARED_STORE` index) is not yet written: a README section and a
-    section here are to come.
+  - No replication lag statistics or backpressure: segment replication's stats and pressure service do not apply to
+    `SHARED_STORE` indices, and a replica's lag is visible only in its search results.
 
 ## Constraints
 
@@ -762,7 +835,7 @@ without waiting for the old primary's lease is `Todo.txt` item 2.
 - **Takeover reads the retained translog.** A new primary reads every operation after the last commit's local
   checkpoint from Aspen, so failover time grows with what was indexed since the last flush
   (`index.translog.flush_threshold_size`, 512 MiB by default).
-- **Failover waits for the lease** until `Todo.txt` item 2 lands: a crashed primary's `write.lock` can be taken only
+- **Failover waits for the lease** until `Todo.txt` item 1 lands: a crashed primary's `write.lock` can be taken only
   once its lease expires (30 s by default).
 - **Replicas poll Aspen.** Each replica shard does one file-table listing and one object read per refresh interval
   (1 s by default), changed or not, so read load grows with replica shards and shorter intervals; in exchange no file
@@ -774,8 +847,8 @@ without waiting for the old primary's lease is `Todo.txt` item 2.
 
 ## Open work
 
-See `Todo.txt`, in priority order: copy-free replicas, promotion and relocation (implemented: see above),
-failover in seconds (with a lost primary allocated on any node), caches and prewarming, and upstream OpenSearch
+See `Todo.txt`, in priority order (copy-free replicas, promotion and relocation, its first item, are implemented: see
+above): failover in seconds (with a lost primary allocated on any node), caches and prewarming, and upstream OpenSearch
 changes. Each item lists what it needs from lucene-aspen.
 
 A node creating many Aspen shards in one cluster state can still lag: `newDirectory`'s bounds are per shard (2 s for
