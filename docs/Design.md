@@ -254,7 +254,9 @@ item 2). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   fetches nothing for it), and the shards allocator places it on any eligible node at once, as a new primary.
   OpenSearch's own handling does the rest: initializing a primary from unassigned raises its term, and a new allocation
   id outside the in-sync set resets the set to that id, keeping the history UUID. Nothing reads the node's local shard
-  state to place it. Snapshot-restore and new primaries and the allocation commands are unchanged. Upstream's
+  state to place it, and nothing force-allocates it: it follows every decider, as a new primary does (see "Lost
+  primaries" for what that means for `cluster.routing.allocation.enable` and filters). Snapshot-restore and new
+  primaries and the allocation commands are unchanged. Upstream's
   remote-store auto-restore (`maybeAutoRestoreFromRemoteStore`) solves the same problem differently, keeping the
   primary allocator responsible, preferring a node with a local copy, waiting out the node-left delay and converting the
   shard only once no copy is found, and opt-in; none of that helps when no node holds data, and a shared store is
@@ -535,9 +537,13 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
 - **Restarts (implemented, tested).** A node keeps only each shard's `_state` (the `REMOTE` shard state and the
   retention leases) on its disk; never a Lucene file or translog file, and nothing it needs: by default a stopped or
   crashed node's primaries are allocated on other nodes at once (see "Lost primaries" below), so a node coming back
-  finds them gone and its old local shard directories are cleaned up, the Aspen indexes untouched. What follows is the
-  path with `index.shared_store.allocate_lost_primary: false`, and for a node that returns before its shards are
-  reallocated (a full-cluster restart). When it restarts, the gateway reports its copy
+  finds them gone and its old local shard directories are cleaned up, the Aspen indexes untouched. A full-cluster
+  restart is no different by default: once a cluster manager has recovered the cluster state, the shards allocator
+  places every Aspen primary on whichever data nodes have joined (throttled by
+  `cluster.routing.allocation.node_initial_primaries_recoveries`), with new allocation ids at raised terms, and
+  rebalances them, copy-free, as the other nodes join; shards do not go back to the nodes that held them. What follows
+  is the path with `index.shared_store.allocate_lost_primary: false`, as in stock OpenSearch. When the node restarts,
+  the gateway reports its copy
   (allocation id, in sync) without opening anything local, the primary allocator gives the shard back to it, and the
   `EXISTING_STORE` recovery opens the same Aspen index (`opensearch/<uuid>/<shard>`): the last Lucene commit from the
   `AspenDirectory`, then the operations above it replayed from the Aspen translog. After a clean stop `write.lock` is
@@ -562,6 +568,15 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   turned on; and that a closed index's shard is reallocated and the index opens with every document.
   `AspenRestartSuite` and `AspenDeletionSuite` turn the setting off, as they test a node coming back or a shard left
   unassigned.
+
+  Such a primary is placed as a new primary is, under every allocation decider and never force-allocated: where the
+  gateway allocator would force a primary back onto the node holding its copy when the deciders refuse it, these stay
+  unassigned. So while `cluster.routing.allocation.enable` (or the index's `index.routing.allocation.enable`) is `none`
+  or `new_primaries`, while allocation filters exclude every live node, or while every node is past the low disk
+  watermark (which exempts only new, empty primaries), a lost Aspen primary stays red, even once its node returns, and
+  is placed as soon as the deciders allow (`SharedStorePrimaryAllocationTests` in the fork pins the `enable` case). For
+  restarts, use `cluster.routing.allocation.enable: primaries`, not `none` or `new_primaries`, or turn the setting off
+  for the stock behaviour.
 
   OpenSearch's explicit allocation commands act on the Aspen index as they act on a local copy. An `EMPTY_STORE`
   recovery (a new shard, or `allocate_empty_primary`) discards the Aspen data: `Store.createEmpty` writes an empty
