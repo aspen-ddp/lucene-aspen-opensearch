@@ -124,6 +124,9 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     `write.lock`. The initial last synced global checkpoint comes from the read-only view, so the deletion policy's
     calls while the writer opens never bind the log.
   - *Adding.* `add` encodes the op and joins the next batch with `AspenLog.enqueue`, returning its location at once.
+    `add(List)`, the engine's batched add, checks every op's term before adding any (as `Translog.add(List)`), then
+    takes the engine's read lock and the state lock once for the whole batch, so its ops are contiguous in the log;
+    each is otherwise added exactly as by `add`.
   - *Oversized operations.* An op is never refused for its size: `InternalEngine` adds it to the translog only after
     giving it a sequence number and writing it to Lucene, so a refusal would leave a sequence-number gap that holds
     the local and global checkpoints back, and no plugin hook can refuse a document before Lucene sees it. An op whose
@@ -168,7 +171,8 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
   - *Snapshots.* `recoverFromTranslog`, `restoreLocalHistoryFromTranslog` and `newChangesSnapshot` share one snapshot.
     Under the state lock it takes from `OpIndex` the winning op of each sequence number in range, as `Translog`'s
     snapshots resolve them: ops a trim marker covers are dropped, then the op of the highest primary term wins, and
-    on a tie the later one in the log. It then reads the log lazily from the first winner, with no lock held, once
+    on a tie the later one in the log (one pass back from the log's end with the markers sorted once,
+    O((ops + markers) log markers)). It then reads the log lazily from the first winner, with no lock held, once
     the last winner is durable, yielding only winners in log order. `totalOperations` is the number of winners and
     `skippedOperations` the ops in range that lost. With `requiredFullRange`, a missing sequence number fails
     `MissingHistoryOperationsException` (an `IllegalStateException`) naming the first one, when the snapshot is
@@ -181,6 +185,11 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     a term below `belowTerm` and a sequence number above `aboveSeqNo` positioned before its `appliesBefore`. A
     record's own position is known only once it is enqueued, so `appliesBefore` is the position just after the last
     op added (after a load, the log's end): every op before the marker sorts before it, and every op after does not.
+    Winners are resolved among retained ops only: should a higher-term copy come before a stale lower-term copy in the
+    log, a trim can take the first and leave the second, which then wins its sequence number, one at or below the
+    value retention keeps the ops above (every op before a trim's target is; see *Retention*). As with `Translog`,
+    which drops whole generations alike, that is harmless: recovery and peers read only above the safe commit's local
+    checkpoint.
   - *Stats.* Exact, from `OpIndex`: total ops and bytes, and uncommitted ones, those with a sequence number above the
     deletion policy's safe-commit local checkpoint. The earliest age is that of the oldest retained op, counted from
     when this manager added or loaded it. `shouldPeriodicallyFlush` follows `InternalTranslogManager`: the bytes above

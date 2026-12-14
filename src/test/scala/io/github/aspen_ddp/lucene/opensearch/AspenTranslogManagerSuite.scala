@@ -162,3 +162,27 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
       engine.translogManager().ensureTranslogSynced(Stream.of(third.getTranslogLocation)) shouldBe true
       engine.getPersistedLocalCheckpoint shouldBe 2
       failures shouldBe empty
+
+  atest("a batch is added contiguously, each op at its own location, and syncs and persists as single adds do"):
+    onEngine(provider = AspenTranslogProvider(LogOptions(maxRecordBytes = 4096))): (fixture, engine) =>
+      val manager = engine.translogManager()
+      def noOp(seqNo: Long, reason: String = "batch") = new Translog.NoOp(seqNo, 1, reason)
+      manager.add(java.util.List.of[Translog.Operation]()) shouldBe empty
+      // The middle op is oversized: its chunks stay between its neighbours
+      val ops = java.util.List.of[Translog.Operation](noOp(0), noOp(1, "x" * 10000), noOp(2))
+      val locations = manager.add(ops)
+      locations.length shouldBe 3
+      locations.toSeq shouldBe locations.toSeq.sorted
+      locations.indices.foreach(i => manager.readOperation(locations(i)) shouldBe ops.get(i))
+      manager.ensureTranslogSynced(Stream.of(locations(2))) shouldBe true
+      engine.getPersistedLocalCheckpoint shouldBe 2
+      manager.getTranslogStats.estimatedNumberOfOperations shouldBe 3
+      val snapshot = manager.newChangesSnapshot(0, 2, true)
+      try Iterator.continually(snapshot.next()).takeWhile(_ != null).map(_.seqNo).toSeq shouldBe Seq(0L, 1L, 2L)
+      finally snapshot.close()
+      // A term newer than the current one refuses the whole batch before adding any of it
+      val before = manager.getTranslogLastWriteLocation
+      intercept[IllegalArgumentException](manager.add(java.util.List.of[Translog.Operation](noOp(3),
+        new Translog.NoOp(4, 9, "future term"))))
+      manager.getTranslogLastWriteLocation shouldBe before
+      manager.getTranslogStats.estimatedNumberOfOperations shouldBe 3

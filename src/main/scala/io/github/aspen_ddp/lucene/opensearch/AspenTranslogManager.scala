@@ -136,28 +136,45 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   // --- adding
 
   override def add(operation: Translog.Operation): Translog.Location =
-    val bytes = TranslogRecords.encode(OpRecord(operation))
-    val records = TranslogRecords.split(bytes, logOptions.maxRecordBytes)
-    val size = records.iterator.map(_.length).sum
+    add(java.util.List.of(operation))(0)
+
+  /** As `Translog.add(List)`: every operation's term is checked before any is added, and the operations are added in one
+    * critical section (the engine's read lock, then `state`, each taken once), so they are contiguous in the log. Each
+    * is processed exactly as a lone `add` would: its own pending record and durable future, in log order. Encoding and
+    * splitting happen before the locks are taken
+    */
+  override def add(operations: java.util.List[Translog.Operation]): Array[Translog.Location] =
+    if operations.isEmpty then Array.empty else addAll(operations)
+
+  private def addAll(operations: java.util.List[Translog.Operation]): Array[Translog.Location] =
+    val encoded = Array.tabulate(operations.size): i =>
+      val operation = operations.get(i)
+      val bytes = TranslogRecords.encode(OpRecord(operation))
+      Encoded(operation, bytes, TranslogRecords.split(bytes, logOptions.maxRecordBytes))
     val term = config.getPrimaryTermSupplier.getAsLong
-    if operation.primaryTerm > term then
-      throw new IllegalArgumentException(
-        s"Operation term is newer than the current term; current term[$term], operation term[$operation]")
+    encoded.foreach: e =>
+      if e.operation.primaryTerm > term then
+        throw new IllegalArgumentException(
+          s"Operation term is newer than the current term; current term[$term], operation term[${e.operation}]")
     val held = context.readLock.acquire()
     try
       ensureOpen()
-      val position = state.synchronized:
+      val positions = state.synchronized:
         val index = loaded()
-        val (p, last, logged) = enqueueAll(records)
-        index.add(p, operation.seqNo, operation.primaryTerm, size, last = last)
-        remember(p, bytes)
-        pending.add(Pending(last, Some(operation.seqNo), None))
-        lastOp = Some(last)
-        lastWrite = new Translog.Location(last.segment, last.offset.toLong, Int.MaxValue)
-        lastEnqueued = afterDurable(last, logged)
-        p
-      TranslogRecords.location(position, size)
+        encoded.map(addLocked(index, _))
+      encoded.indices.map(i => TranslogRecords.location(positions(i), encoded(i).size)).toArray
     finally held.close()
+
+  /** Under `state`: enqueues `e`'s records, contiguous, and records the operation; gives its first position */
+  private def addLocked(index: OpIndex, e: Encoded): LogPosition =
+    val (p, last, logged) = enqueueAll(e.records)
+    index.add(p, e.operation.seqNo, e.operation.primaryTerm, e.size, last = last)
+    remember(p, e.bytes)
+    pending.add(Pending(last, Some(e.operation.seqNo), None))
+    lastOp = Some(last)
+    lastWrite = new Translog.Location(last.segment, last.offset.toLong, Int.MaxValue)
+    lastEnqueued = afterDurable(last, logged)
+    p
 
   /** Under `state`: joins `bytes` to the log's batches. Any failure breaks: the records are within the size limit */
   private def enqueue(bytes: Array[Byte]): (LogPosition, Future[Unit]) =
@@ -486,8 +503,9 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
     * `Translog.newSnapshot` does, but at once, when `requiredFullRange` and a sequence number in range is missing
     */
   private def newSnapshot(from: Long, to: Long, requiredFullRange: Boolean): Snapshot =
-    require(from <= to, s"from_seq_no [$from] > to_seq_no [$to]")
-    require(from >= 0, s"from_seq_no must be non-negative [$from]")
+    // Assertions, as in Translog.newSnapshot: the callers' arguments, never input read from the log
+    assert(from <= to, s"from_seq_no [$from] > to_seq_no [$to]")
+    assert(from >= 0, s"from_seq_no must be non-negative [$from]")
     state.synchronized:
       val winners = loaded().winners(from, to)
       val last = winners.positions.lastOption
@@ -532,7 +550,8 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
           if !cursor.hasNext then
             throw new IOException(s"The translog of $shardId ended before position $wanted")
           val (p, bytes) = cursor.next()
-          assembler.offer(p, bytes).foreach: whole =>
+          // A chunk set before the wanted position is a loser's: it is checked but not put together
+          assembler.offer(p, bytes, Ordering[LogPosition].gteq(_, wanted)).foreach: whole =>
             if whole.first == wanted then
               whole.record match
                 case OpRecord(op) => found = op
@@ -590,7 +609,11 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   private def planTrim(keepAbove: Long): Option[Trim] =
     val index = loaded()
     val end = log.end
-    // The end may fall between the batches of an operation's chunks
+    // Capped by the end, the position after the last durable record: a trim never passes records still in flight. The
+    // end may fall between the batches of an operation's chunks, hence `outsideOps`. A capped trim still records
+    // `keepAbove` in `trimmedAbove`, so later calls with the same value skip, though records then in flight at or below
+    // it, now durable, could go too. That only keeps more than retention needs, never less, and only until `keepAbove`
+    // next moves (with a new safe commit or `setMinSeqNoToKeep`), when the trim after it takes them
     val wanted = index.outsideOps(index.firstPositionAbove(keepAbove).fold(end)(Ordering[LogPosition].min(_, end)))
     val oldestSnapshot = openSnapshots.valuesIterator.minOption
     val heldBack = oldestSnapshot.exists(Ordering[LogPosition].lt(_, wanted))
@@ -672,6 +695,10 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
 
 object AspenTranslogManager:
   private val SyncPermits = Int.MaxValue
+
+  /** An operation to add: its `OpRecord` encoding `bytes`, and the `records` holding it (itself, or its chunks) */
+  private final case class Encoded(operation: Translog.Operation, bytes: Array[Byte], records: Seq[Array[Byte]]):
+    val size: Int = records.iterator.map(_.length).sum
 
   /** A record enqueued and not yet processed as durable: an operation's `seqNo`, a global checkpoint, or neither (a
     * trim marker)

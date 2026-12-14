@@ -108,18 +108,37 @@ final class OpIndex:
 
   /** The operations a snapshot of sequence numbers `from` to `to` (inclusive) yields, as `Translog`'s snapshots resolve
     * them: an operation a trim marker covers is dropped, then of the operations of one sequence number the one of the
-    * highest primary term wins, and of those the later in the log
+    * highest primary term wins, and of those the later in the log.
+    *
+    * One pass over the operations from the end of the log back, with the trim markers sorted once: a marker applies to
+    * the operations before its `appliesBefore`, so the markers active at an operation are those passed so far, kept as a
+    * `Coverage`; going backwards, of one sequence number's operations the first seen of the highest term wins. That is
+    * O((ops + markers) log markers), where checking every marker for every operation was O(ops × markers).
+    *
+    * Winners are resolved among the retained operations only. A marker covers only operations before it, so it is
+    * trimmed only with all of them. But if a sequence number's higher-term copy comes before a stale lower-term copy in
+    * the log (the translog takes operations in any order), a trim can take the higher-term copy and leave the stale
+    * one, which then wins its sequence number. That sequence number is at or below `keepAbove` (the safe commit's local
+    * checkpoint, or lower), as every operation before a trim's target is. It is harmless, as with `Translog`, which
+    * drops whole generations alike: recovery and peers read only operations above the safe commit's local checkpoint
+    * (the commit holds the rest), so no snapshot that matters ranges over it
     */
   def winners(from: Long, to: Long): Winners =
+    val markers = trims.iterator.map(_._1).toArray.sortBy(_.appliesBefore)(using Ordering[LogPosition].reverse)
+    val coverage = Coverage()
+    var nextMarker = 0
     val best = mutable.HashMap.empty[Long, (LogPosition, Long)]
     var dropped = 0
-    ops.forEach: (p, e) =>
+    ops.descendingMap.forEach: (p, e) =>
+      while nextMarker < markers.length && Ordering[LogPosition].gt(markers(nextMarker).appliesBefore, p) do
+        coverage.add(markers(nextMarker))
+        nextMarker += 1
       if e.seqNo >= from && e.seqNo <= to then
-        if trims.exists((t, _) => covers(t, p, e)) then
+        if coverage.covers(e) then
           dropped += 1
         else
           best.get(e.seqNo) match
-            case Some((_, term)) if term > e.term => dropped += 1
+            case Some((_, term)) if term >= e.term => dropped += 1
             case previous =>
               if previous.isDefined then dropped += 1
               best.put(e.seqNo, (p, e.term))
@@ -158,9 +177,27 @@ object OpIndex:
     */
   final case class Winners(positions: IndexedSeq[LogPosition], seqNos: IndexedSeq[Long], dropped: Int)
 
-  /** A trim marker drops an operation of an older term than `belowTerm`, above `aboveSeqNo`, before the marker */
-  private def covers(t: TrimRecord, p: LogPosition, e: Entry): Boolean =
-    e.term < t.belowTerm && e.seqNo > t.aboveSeqNo && Ordering[LogPosition].lt(p, t.appliesBefore)
+  /** Trim markers, as one: whether any of them drops an operation of a term below its `belowTerm` and a sequence number
+    * above its `aboveSeqNo` (their positions are for the caller to check). It keeps only the markers no other one
+    * outdoes (one of a `belowTerm` at least as high and an `aboveSeqNo` at most as high): by `belowTerm`, their
+    * `aboveSeqNo`s then rise with it, so the lowest `aboveSeqNo` of the markers above a term is the next one's
+    */
+  private final class Coverage:
+    /** `belowTerm` to `aboveSeqNo`, both strictly increasing */
+    private val frontier = new java.util.TreeMap[java.lang.Long, java.lang.Long]()
+
+    def add(t: TrimRecord): Unit =
+      val outdoneBy = frontier.ceilingEntry(t.belowTerm)
+      if outdoneBy == null || outdoneBy.getValue > t.aboveSeqNo then
+        val lower = frontier.headMap(t.belowTerm, true).descendingMap.values.iterator
+        var more = true
+        while more && lower.hasNext do
+          if lower.next() >= t.aboveSeqNo then lower.remove() else more = false
+        frontier.put(t.belowTerm, t.aboveSeqNo)
+
+    def covers(e: Entry): Boolean =
+      val next = frontier.higherEntry(e.term)
+      next != null && e.seqNo > next.getValue
 
   private final case class Totals(var count: Int, var bytes: Long)
 
