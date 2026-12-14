@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenLog, AspenLogReader, DirectoryOptions, LockSuperseded, LogPosition}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenLog, AspenLogReader, DirectoryOptions}
+import io.github.aspen_ddp.lucene.{LockSuperseded, LogPosition}
 import org.apache.lucene.store.{ByteBuffersDirectory, LockObtainFailedException}
 import org.opensearch.index.translog.{Translog, TranslogCorruptedException}
 import org.opensearch.threadpool.{TestThreadPool, ThreadPool}

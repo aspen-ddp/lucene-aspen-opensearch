@@ -142,9 +142,9 @@ object AspenPrimaryEngine:
     * the lock at once, without waiting for a live holder's lease (the holder is fenced); an equal term waits for a live
     * holder's lease up to the directory's `lockWait`, as a relocation's aborted hand-off does; a lower term is refused
     * at once (`LockSuperseded`, or `IllegalArgumentException` from a directory that already used a higher term).
-    * Between the release and the `IndexWriter`'s own obtain only another writer of this shard could take the lock, and the writer
-    * would then wait for it, or fail, as it does without this step. A failure to obtain the lock fails engine creation,
-    * as `InternalEngine` fails it when its writer cannot obtain the lock
+    * Between the release and the `IndexWriter`'s own obtain only another writer of this shard could take the lock, and
+    * the writer would then wait for it, or fail, as it does without this step. A failure to obtain the lock fails
+    * engine creation, as `InternalEngine` fails it when its writer cannot obtain the lock
     */
   def fenceOtherWriters(config: EngineConfig): EngineConfig =
     try

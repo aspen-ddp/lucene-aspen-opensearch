@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, LockSuperseded, LogOptions, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, LockSuperseded, LogOptions}
+import io.github.aspen_ddp.lucene.WriterFenced
 import org.apache.lucene.index.Term
 import org.scalatest.Assertion
 import org.apache.lucene.search.TermQuery

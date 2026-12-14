@@ -34,6 +34,9 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
     */
   private val PromotionLimit = 20.seconds
 
+  /** Documents the promoted-copy test leaves unflushed in the translog, for the new primary to replay */
+  private val Backlog = 5000
+
   private val Index = "promoted"
 
   private def aspenIndex(extra: (String, String)*): Settings =
@@ -310,8 +313,12 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       for node <- survivors do
         eventually(5.seconds, s"the replica on ${cluster.nodeName(node)}"):
           count(cluster, s"_only_nodes:${cluster.nodeId(node)}", manager) == loaded
-      // Each survivor's copy, searched on its own, whatever its role; a copy that is primary in its node's routing table
-      // is the promoted one, taking over or done
+      // A large translog above the newest commit (the index flushes at 1 gb), so the new primary's replay takes
+      // measurably long, and the promoted copy is searched as primary many times before it acknowledges a write
+      for from <- loaded until loaded + Backlog by 500 do
+        indexDocs(cluster, manager, from, from + 500)
+      // Each survivor's copy, searched on its own, whatever its role; a copy that is primary in its node's routing
+      // table is the promoted one, taking over or done
       val low = ConcurrentLinkedQueue[String]()
       val asPrimary = AtomicLong()
       val stop = AtomicBoolean(false)
@@ -336,8 +343,8 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
         searcher.join(30000)
       info(s"${asPrimary.get} searches of the promoted copy as primary until the probe was acknowledged")
       low.asScala.toSeq shouldBe empty
-      // The promoted copy was searched as primary, in a window of a few hundred ms (searches every 20 ms)
-      asPrimary.get should be > 0L
+      // The promoted copy was searched as primary while the new engine replayed the backlog (a search every 20 ms)
+      asPrimary.get should be > 3L
 
   atest("a promoted replica takes over while the old primary's lease is still live"):
     withCluster(3, promotionOptions): cluster =>
