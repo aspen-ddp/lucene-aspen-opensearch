@@ -90,8 +90,11 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
   kept. The promoted replica's primary term is higher than the old primary's, so it takes the lock at once, without
   waiting for the crashed primary's lease (30 s by default); a primary that is alive but partitioned is fenced and its
   next write fails (with request durability; with `async`, writes it acknowledged since its last sync may be lost, as
-  for any async crash). With no replica, the shard stays red until its node returns, as in stock OpenSearch
-  (allocating it on any node is `Todo.txt` item 1).
+  for any async crash). With no replica, the primary is allocated at once on another eligible node (fork section,
+  "Primary allocation for shared stores"): the shard is red only from the node's loss to the new primary's recovery,
+  where stock OpenSearch keeps it red until the node returns. The new primary's term is raised, so it too takes
+  `write.lock` at once and replays the translog, and nothing acknowledged is lost. An index with
+  `index.shared_store.allocate_lost_primary: false` waits for its node instead, as in stock OpenSearch.
 - **Losing a replica's node.** Nothing is rebuilt: there is no data to copy. A new replica is placed at once on any
   eligible node and opens the index. OpenSearch's delay for a node that left
   (`index.unassigned.node_left.delayed_timeout`), which lets a restarting node reuse its local copy, does not apply, and
@@ -128,7 +131,7 @@ Route B needs seams OpenSearch keeps from plugins: on stock OpenSearch the trans
 local translog file, and copy-free replicas could not be built cleanly at all. Changes to OpenSearch are made on its
 branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
 OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
-item 3). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+item 2). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
 
 - **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
   a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,
@@ -242,6 +245,21 @@ item 3). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   (`TransportNodesListShardStoreMetadataHelper`) answers an empty listing for a shared-store shard without opening the
   shard's local path, where reading the store used to create an empty `index` directory. Other indices behave as
   before.
+- **Primary allocation for shared stores (implemented):** with no active copy, OpenSearch's primary allocator places an
+  `EXISTING_STORE` primary only on a node that reports an in-sync copy (its local shard state), and otherwise leaves
+  the shard red (`NO_VALID_SHARD_COPY`) until such a node returns. A shared-store copy holds nothing on its node, so a
+  new index setting, `index.shared_store.allocate_lost_primary` (boolean, default `true`, dynamic, ignored for other
+  replication types), lets such a primary go anywhere: while it is on, `PrimaryShardAllocator.isResponsibleFor(shard,
+  allocation)` is false for an `EXISTING_STORE` primary of a `SHARED_STORE` index (also in batch mode, which then
+  fetches nothing for it), and the shards allocator places it on any eligible node at once, as a new primary.
+  OpenSearch's own handling does the rest: initializing a primary from unassigned raises its term, and a new allocation
+  id outside the in-sync set resets the set to that id, keeping the history UUID. Nothing reads the node's local shard
+  state to place it. Snapshot-restore and new primaries and the allocation commands are unchanged. Upstream's
+  remote-store auto-restore (`maybeAutoRestoreFromRemoteStore`) solves the same problem differently, keeping the
+  primary allocator responsible, preferring a node with a local copy, waiting out the node-left delay and converting the
+  shard only once no copy is found, and opt-in; none of that helps when no node holds data, and a shared store is
+  always fenced, so this change declines responsibility instead (as for shared-store replicas) and is on by default
+  (the fork commit records the reasoning).
 
 ## The translog (implemented)
 
@@ -515,7 +533,11 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
 - **Remote data (implemented).** `AspenDirectoryFactory.isDataRemote` is true, through the fork's extension point
   (above), so the shard's state is persisted as `REMOTE` and a restarted node does not look for a local Lucene index.
 - **Restarts (implemented, tested).** A node keeps only each shard's `_state` (the `REMOTE` shard state and the
-  retention leases) on its disk; never a Lucene file or translog file. When it restarts, the gateway reports its copy
+  retention leases) on its disk; never a Lucene file or translog file, and nothing it needs: by default a stopped or
+  crashed node's primaries are allocated on other nodes at once (see "Lost primaries" below), so a node coming back
+  finds them gone and its old local shard directories are cleaned up, the Aspen indexes untouched. What follows is the
+  path with `index.shared_store.allocate_lost_primary: false`, and for a node that returns before its shards are
+  reallocated (a full-cluster restart). When it restarts, the gateway reports its copy
   (allocation id, in sync) without opening anything local, the primary allocator gives the shard back to it, and the
   `EXISTING_STORE` recovery opens the same Aspen index (`opensearch/<uuid>/<shard>`): the last Lucene commit from the
   `AspenDirectory`, then the operations above it replayed from the Aspen translog. After a clean stop `write.lock` is
@@ -529,6 +551,17 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   (through the store's directory and the translog provider's), which never fired; every `write.lock` was taken on a
   `generic` thread (recoveries). Only `newDirectory`, which opens the Aspen index without a lock, runs on the applier
   thread.
+- **Lost primaries (implemented, tested).** With no replica, a primary whose node is lost is allocated on another
+  eligible node at once (the fork's `index.shared_store.allocate_lost_primary`, on by default; fork section). Its
+  `EXISTING_STORE` recovery is a restart's, on another node: it opens the Aspen index, takes `write.lock` at the raised
+  term without waiting for the lost node's lease, and replays the translog. `AspenLostPrimarySuite` crashes a node
+  holding shards of a zero-replica index and checks the index goes green on the other nodes with every acknowledged
+  document, no `write.lock` wait (a few milliseconds; green came about 0.3 s after the crash on an idle machine) and no
+  failed allocation, and takes writes; that the crashed node rejoins
+  without a second primary and with the Aspen indexes intact; that with the setting off the shard stays red until it is
+  turned on; and that a closed index's shard is reallocated and the index opens with every document.
+  `AspenRestartSuite` and `AspenDeletionSuite` turn the setting off, as they test a node coming back or a shard left
+  unassigned.
 
   OpenSearch's explicit allocation commands act on the Aspen index as they act on a local copy. An `EMPTY_STORE`
   recovery (a new shard, or `allocate_empty_primary`) discards the Aspen data: `Store.createEmpty` writes an empty
@@ -855,7 +888,8 @@ different replication model" gives the operators' account of what this changes.
   (a node past the low watermark takes no new shard, Aspen ones included). `AspenRelocationSuite` checks that a node
   with less free space above the high watermark than the shard's size accepts the Aspen shard and refuses a local
   shard of the same size. Replicas are placed by the deciders alone, on any eligible node at once: the fork's replica
-  allocator needs no store match for a shared store and never delays a replica whose node left. The same-shard rule
+  allocator needs no store match for a shared store and never delays a replica whose node left. So are primaries with
+  no active copy, unless `index.shared_store.allocate_lost_primary` is off (see "Lost primaries"). The same-shard rule
   and awareness apply unchanged.
 - **Failure modes.** A replica that cannot reach Aspen logs its failed poll and keeps serving its current reader; a
   reader whose files are gone falls back to the last commit (lucene-aspen). A primary whose publish fails leaves
@@ -929,9 +963,8 @@ different replication model" gives the operators' account of what this changes.
 
 ## Open work
 
-See `Todo.txt`, in priority order (copy-free replicas, promotion and relocation, its first item, are implemented: see
-above; so is failover in seconds): a lost primary allocated on any node, caches and prewarming, and upstream OpenSearch
-changes. Each item lists what it needs from lucene-aspen.
+See `Todo.txt`, in priority order (copy-free replicas, promotion and relocation, failover in seconds and a lost
+primary allocated on any node are implemented: see above): caches and prewarming, and upstream OpenSearch changes. Each item lists what it needs from lucene-aspen.
 
 A node creating many Aspen shards in one cluster state can still lag: `newDirectory`'s bounds are per shard (2 s for
 the connection, 10 s to open), and the shards of one cluster state are created one after another on the applier

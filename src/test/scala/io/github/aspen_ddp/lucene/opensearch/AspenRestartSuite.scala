@@ -21,11 +21,17 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
 
   private val Shards = 3
 
+  /** These tests are about the node coming back: with the default, a lost primary is allocated on another node at
+    * once (AspenLostPrimarySuite), so the shards would have moved before the node returns
+    */
+  private val WaitForNode = "index.shared_store.allocate_lost_primary" -> "false"
+
   private def aspenIndex(extra: (String, String)*): Settings =
     val b = Settings.builder()
       .put("index.number_of_shards", Shards)
       .put("index.number_of_replicas", 0)
       .put(AspenEnginePlugin.Enabled.getKey, true)
+      .put(WaitForNode._1, WaitForNode._2)
     extra.foreach((k, v) => b.put(k, v))
     b.build()
 
@@ -92,7 +98,9 @@ class AspenRestartSuite extends AspenOpenSearchSuite:
     withCluster(3, restartOptions): cluster =>
       cluster.client().admin().indices().prepareCreate("forced").setSettings(
         Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0)
-          .put(AspenEnginePlugin.Enabled.getKey, true).build()).get()
+          .put(AspenEnginePlugin.Enabled.getKey, true)
+          // The shard must still be unassigned when the command runs
+          .put(WaitForNode._1, WaitForNode._2).build()).get()
       cluster.waitForGreen("forced")
       indexDocs(cluster, "forced", 20)
       val node = cluster.nodeOf("forced", 0)

@@ -22,10 +22,15 @@ class AspenDeletionSuite extends AspenOpenSearchSuite:
 
   private val Shards = 3
 
+  /** A stopped or crashed node's shards stay with it: these tests need a shard left unassigned, or a crashed node's
+    * lease keeping its shard's Aspen index in use, which a lost primary allocated on another node at a higher term
+    * (the default, see AspenLostPrimarySuite) would end at once
+    */
   private val aspenIndex = Settings.builder()
     .put("index.number_of_shards", Shards)
     .put("index.number_of_replicas", 0)
     .put(AspenEnginePlugin.Enabled.getKey, true)
+    .put("index.shared_store.allocate_lost_primary", false)
     .build()
 
   private def create(cluster: TestCluster, index: String, settings: Settings = aspenIndex): Unit =
