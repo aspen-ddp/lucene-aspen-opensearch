@@ -36,8 +36,10 @@ import scala.util.Try
   * they run inside `blockingly`, and `close` too, before the test's in-memory system is shut down
   *
   * @param settings added to every node's settings, last
+  * @param plugins added to every node's plugins (such as `MockInternalClusterInfoService.TestPlugin`)
   */
-final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY)
+final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY,
+                        plugins: Seq[Class[? <: Plugin]] = Seq.empty)
     extends AutoCloseable:
   require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
 
@@ -190,7 +192,7 @@ final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, set
 
   private def startNode(i: Int, bootstrap: Boolean): Unit =
     Files.createDirectories(baseDir.resolve(nodeName(i)))
-    val n = new MockNode(nodeSettings(i, bootstrap), TestCluster.Plugins)
+    val n = new MockNode(nodeSettings(i, bootstrap), (TestCluster.Plugins.asScala ++ plugins).asJava)
     try
       n.start()
     catch

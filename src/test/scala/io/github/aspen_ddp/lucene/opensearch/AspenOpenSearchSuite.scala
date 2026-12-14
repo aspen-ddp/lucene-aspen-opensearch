@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, PoolObjectAllocatorI
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, IndexConfig}
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.util.io.IOUtils
+import org.opensearch.plugins.Plugin
 
 import java.nio.file.Files
 import scala.concurrent.{ExecutionContext, Future, blocking}
@@ -41,13 +42,14 @@ abstract class AspenOpenSearchSuite extends IntegrationTestSuite:
     * it runs `blockingly`, so the in-memory system, which runs on this suite's `executionContext`, keeps running
     */
   def withCluster[T](nodes: Int, options: DirectoryOptions = clusterOptions, chunkSize: Int = 64 * 1024,
-                     settings: Settings = Settings.EMPTY)(body: TestCluster => T): Future[T] =
+                     settings: Settings = Settings.EMPTY, plugins: Seq[Class[? <: Plugin]] = Seq.empty)
+                    (body: TestCluster => T): Future[T] =
     given ExecutionContext = executionContext
     val systemId = TestAspenSystems.register(client, IndexConfig(poolAllocatorId, poolAllocatorId, chunkSize), options)
     blockingly:
       val dir = Files.createTempDirectory("aspen-test-cluster")
       try
-        val cluster = TestCluster(systemId, nodes, dir, settings)
+        val cluster = TestCluster(systemId, nodes, dir, settings, plugins)
         try body(cluster)
         finally cluster.close()
       finally

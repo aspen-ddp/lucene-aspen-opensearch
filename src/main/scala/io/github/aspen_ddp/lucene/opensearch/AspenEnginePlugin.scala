@@ -2,8 +2,6 @@ package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
 import org.apache.logging.log4j.LogManager
-import org.opensearch.cluster.routing.allocation.decider.AllocationDecider
-import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.cluster.NamedDiff
 import org.opensearch.cluster.metadata.{IndexMetadata, IndexNameExpressionResolver, Metadata}
 import org.opensearch.cluster.service.ClusterService
@@ -16,7 +14,7 @@ import org.opensearch.index.{IndexModule, IndexSettings}
 import org.opensearch.index.engine.EngineFactory
 import org.opensearch.index.shard.IndexSettingProvider
 import org.opensearch.index.translog.TranslogProvider
-import org.opensearch.plugins.{ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
+import org.opensearch.plugins.{EnginePlugin, IndexStorePlugin, Plugin}
 import org.opensearch.repositories.RepositoriesService
 import org.opensearch.script.ScriptService
 import org.opensearch.threadpool.ThreadPool
@@ -37,7 +35,7 @@ import scala.util.Try
   * docs/superpowers/specs/2026-12-13-translog-provider-design.md and "Plugin shape" in
   * docs/superpowers/specs/2026-12-13-store-plugin-design.md
   */
-class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin with ClusterPlugin:
+class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
   LinkageCheck.run()
 
   /** The node's connection to Aspen, set once by `createComponents`; `None` on a node without `aspen.client.config` */
@@ -152,11 +150,6 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
   override def getNamedXContent: java.util.List[NamedXContentRegistry.Entry] =
     java.util.List.of(new NamedXContentRegistry.Entry(classOf[Metadata.Custom], new ParseField(AspenDeletions.TYPE),
       (p: XContentParser) => AspenDeletions.fromXContent(p)))
-
-  /** Refuses relocating Aspen shards until replicas exist, see `AspenRelocationDecider` */
-  override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)
-      : java.util.Collection[AllocationDecider] =
-    Collections.singletonList[AllocationDecider](new AspenRelocationDecider)
 
   /** Releases the node's Aspen client if it connected, best-effort: nothing depends on it (crash-only) */
   override def close(): Unit =

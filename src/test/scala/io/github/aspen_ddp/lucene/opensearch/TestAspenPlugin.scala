@@ -13,7 +13,7 @@ import org.opensearch.plugins.IndexStorePlugin
 import java.io.IOException
 import java.nio.file.Path
 import java.util.{Collections, UUID}
-import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -93,6 +93,7 @@ object TestAspenSystems:
     systems.remove(id)
     directories.keySet.removeIf(_._1 == id)
     lockWaits.keySet.removeIf(_._1 == id)
+    gates.keySet.removeIf(_._1 == id)
 
   /** The message of the `IOException` a crashed node's directory fails every write with */
   val CrashedMessage = "simulated crash: this node's directory no longer writes"
@@ -128,6 +129,35 @@ object TestAspenSystems:
   def writeLockWaits(systemId: String, nodeName: String): Seq[FiniteDuration] =
     Option(lockWaits.get((systemId, nodeName))).map(_.asScala.toSeq).getOrElse(Seq.empty)
 
+  /** Holds up the next `write.lock` obtain through one node's directories, for a test to act while the node is about
+    * to take the lock (`afterObtain` false: held before the obtain) or holds it (`afterObtain` true: held once it is
+    * obtained, before `obtainLock` returns). `reached` counts down when the obtain is held; `open` lets it go on. Held
+    * at most `limit`, so a test that fails never leaves a node's thread blocked for good
+    */
+  final class LockGate(val afterObtain: Boolean, limit: FiniteDuration = 60.seconds):
+    val reached = new CountDownLatch(1)
+    private val opened = new CountDownLatch(1)
+
+    def open(): Unit = opened.countDown()
+
+    /** Waits until an obtain is held, failing after `timeout` */
+    def awaitReached(timeout: FiniteDuration): Unit =
+      if !reached.await(timeout.toMillis, TimeUnit.MILLISECONDS) then
+        throw new AssertionError(s"no write.lock obtain reached the gate within $timeout")
+
+    private[TestAspenSystems] def hold(): Unit =
+      reached.countDown()
+      opened.await(limit.toMillis, TimeUnit.MILLISECONDS)
+
+  /** One-shot gates on nodes' next `write.lock` obtain, by system id and node name */
+  private val gates = new ConcurrentHashMap[(String, String), LockGate]()
+
+  /** Holds up the next `write.lock` obtain through node `nodeName`'s directories (see `LockGate`) */
+  def gateWriteLock(systemId: String, nodeName: String, afterObtain: Boolean): LockGate =
+    val gate = new LockGate(afterObtain)
+    gates.put((systemId, nodeName), gate)
+    gate
+
   /** A node's directory: the `AspenDirectory` until `crash`, then a dead process's (see `TestAspenSystems.crash`) */
   final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
     @volatile private var crashed = false
@@ -141,11 +171,14 @@ object TestAspenSystems:
         throw new IOException(CrashedMessage)
 
     override def obtainLock(name: String): Lock =
+      val gate = if name == AspenDirectory.WriteLock then Option(gates.remove(key)) else None
+      gate.filterNot(_.afterObtain).foreach(_.hold())
       val start = java.lang.System.nanoTime()
       val lock = in.obtainLock(name)
       if name == AspenDirectory.WriteLock then
         val waited = (java.lang.System.nanoTime() - start).nanos
         lockWaits.computeIfAbsent(key, _ => new ConcurrentLinkedQueue()).add(waited)
+      gate.filter(_.afterObtain).foreach(_.hold())
       new Lock:
         override def close(): Unit =
           if !crashed then

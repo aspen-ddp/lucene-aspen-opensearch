@@ -6,8 +6,8 @@ local disk, and acknowledged writes survive the loss of every node.
 
 **Status:** the translog and the store plugin are implemented and tested: an `index.aspen.enabled` index gets an
 Aspen index per shard, restarted nodes recover their shards from Aspen, and the cluster manager deletes the Aspen
-indexes of deleted indices. Replicas are not supported yet (planned: copy-free replicas reading the primary's index in
-place), so relocation is refused. [The design document](docs/Design.md) describes what is built, its settings,
+indexes of deleted indices. Replicas read the primary's index in place, copying nothing, a replica is promoted when
+its primary's node fails, and shards relocate as a copy-free hand-off. [The design document](docs/Design.md) describes what is built, its settings,
 operational requirements and known limitations, and marks what is planned; [Todo.txt](Todo.txt) lists the remaining
 work in priority order.
 
