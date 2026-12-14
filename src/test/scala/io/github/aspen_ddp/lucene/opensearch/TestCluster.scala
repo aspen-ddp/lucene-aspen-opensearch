@@ -37,7 +37,7 @@ import scala.util.Try
   *
   * @param settings added to every node's settings, last
   */
-final class TestCluster(systemId: String, dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY)
+final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY)
     extends AutoCloseable:
   require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
 
@@ -93,10 +93,21 @@ final class TestCluster(systemId: String, dataNodes: Int, baseDir: Path, setting
     */
   def stopNode(i: Int, await: Boolean = true): Unit =
     val n = node(i)
-    nodes(i) = None
     TestCluster.closeNode(n)
+    // Tracked until it has closed, so a node that failed to close is still closed by `close`
+    synchronized:
+      nodes(i) = None
     if await && running.nonEmpty then
       waitForNodes()
+
+  /** Node `i` dies, as a crashed process would: its Aspen directories stop renewing their leases, write nothing more
+    * and release nothing (see `TestAspenSystems.crash`), so its shards' `write.lock` fences stay held until their
+    * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster
+    */
+  def crashNode(i: Int, await: Boolean = true): Unit =
+    node(i)
+    TestAspenSystems.crash(systemId, nodeName(i))
+    stopNode(i, await)
 
   /** Starts node `i` again, with its name, port and data path, and waits until it has joined the cluster */
   def startNode(i: Int): Unit =

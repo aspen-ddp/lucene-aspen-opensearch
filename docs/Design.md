@@ -65,8 +65,9 @@ item 5). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   deprecated, beside the new `trimUnsafeCommits(long)`, so the public API stays compatible (`:server:japicmp`).
 - **Remote data location (implemented):** `IndexStorePlugin.DirectoryFactory.isDataRemote(IndexSettings)` (default
   false) declares that the directories a factory creates keep the shard's data off the node's local disk;
-  `Store.isDataRemote()` asks the store's factory. `IndexShard` then persists the shard's `ShardStateMetadata` with
-  `IndexDataLocation.REMOTE`, as it already did for searchable snapshot indices, and at node startup the gateway
+  `Store.isDataRemote()` asks the store's factory (`IndexModule` wraps the store type's factory to wrap its
+  directories, and the wrapper delegates `isDataRemote`). `IndexShard` then persists the shard's `ShardStateMetadata`
+  with `IndexDataLocation.REMOTE`, as it already did for searchable snapshot indices, and at node startup the gateway
   (`TransportNodesGatewayStartedShardHelper`) reports such a copy without opening a local Lucene index, which a shard
   in Aspen does not have. Factories that do not override it, OpenSearch's own included, behave as before.
 - **A store shared with the primary (planned, item 2):** a replica mode in which replicas neither commit nor copy files.
@@ -291,6 +292,25 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   in `obtainLock` instead of failing allocations until OpenSearch's retries (`index.allocation.max_retries`) run out.
 - **Remote data (implemented).** `AspenDirectoryFactory.isDataRemote` is true, through the fork's extension point
   (above), so the shard's state is persisted as `REMOTE` and a restarted node does not look for a local Lucene index.
+- **Restarts (implemented, tested).** A node keeps only each shard's `_state` (the `REMOTE` shard state and the
+  retention leases) on its disk; never a Lucene file or translog file. When it restarts, the gateway reports its copy
+  (allocation id, in sync) without opening anything local, the primary allocator gives the shard back to it, and the
+  `EXISTING_STORE` recovery opens the same Aspen index (`opensearch/<uuid>/<shard>`): the last Lucene commit from the
+  `AspenDirectory`, then the operations above it replayed from the Aspen translog. After a clean stop `write.lock` is
+  free at once (`AspenDirectory.close` releases its fence and deletes the lease). After a crash the dead process's
+  lease still holds it until `leaseExpiry` after its last renewal; the recovery's `obtainLock` waits that out (within
+  `lockWait`, see Directory options) on the recovery's thread, so the shard comes back with no failed allocation and
+  no `_cluster/reroute?retry_failed`. No cluster-applier-thread path takes `write.lock` on an Aspen store: checked by
+  an assertion on the thread name in every `obtainLock` of the restart tests (through the store's directory and the
+  translog provider's), which never fired; every `write.lock` was taken on a `generic` thread (recoveries). Only
+  `newDirectory`, which opens the Aspen index without a lock, runs on the applier thread.
+
+  OpenSearch's explicit allocation commands act on the Aspen index as they act on a local copy. An `EMPTY_STORE`
+  recovery (a new shard, or `allocate_empty_primary`) discards the Aspen data: `Store.createEmpty` writes an empty
+  commit over the Aspen index and the translog provider starts a new, empty history, so the shard's documents are
+  gone, as a local copy's would be. `allocate_stale_primary` recovers the Aspen index as it is (`EXISTING_STORE`, with
+  a new history UUID), translog replay included; as every copy of a shard is the one Aspen index, the "stale" copy is
+  in fact the latest, and nothing in Aspen is lost.
 - **Relocation refused (implemented).** Until copy-free replicas exist (`Todo.txt` item 2), `AspenRelocationDecider`
   (`aspen_relocation`, registered through `ClusterPlugin.createAllocationDeciders`) refuses moving the shards of
   `index.aspen.enabled` indices, with the message `shards of index.aspen.enabled indices cannot be relocated yet`:
@@ -308,10 +328,14 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   it, are left off the test classpath: with the runner's jar present, OpenSearch's `Randomness` takes its randomness
   from the runner's context and fails on every node thread, as none runs under the runner. `AspenClusterSuite` checks
   that an `index.aspen.enabled` index gets the `aspen` store type, an Aspen index per shard and no local Lucene files,
-  that its documents are found by search and get, and that other indices are unaffected.
+  that its documents are found by search and get, and that other indices are unaffected. `AspenRestartSuite` restarts
+  a node holding a shard (not the cluster manager, so three nodes keep a cluster manager) cleanly and after a simulated
+  crash, with 3 s leases: `TestAspenPlugin` wraps each directory in a `FilterDirectory` registered under the node, and
+  `TestAspenSystems.crash` stops its lease renewal and makes it fail writes (so closing the node cannot commit, as a
+  dead process would not) and release nothing on close, leaving the fence held. Each restart gets every document back
+  (after the crash, unflushed ones from the translog), on the same node, without a reroute.
 - **Planned:** deleting a shard's Aspen index with its OpenSearch index (by the elected cluster manager), placing Aspen
-  shards only on nodes with a client (an allocation decider), and the cluster tests of relocation, restarts and
-  deletion.
+  shards only on nodes with a client (an allocation decider), and the cluster tests of relocation and deletion.
 
 ## Copy-free replicas and promotion (planned)
 

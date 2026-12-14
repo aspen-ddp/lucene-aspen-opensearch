@@ -1,12 +1,19 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.aspen.client.AspenClient
-import io.github.aspen_ddp.lucene.{DirectoryOptions, IndexConfig}
+import io.github.aspen_ddp.lucene.{AspenDirectory, DirectoryOptions, IndexConfig}
+import org.apache.lucene.store.{Directory, FilterDirectory, IOContext, IndexOutput, Lock, LockFactory}
 import org.opensearch.common.settings.{Setting, Settings}
 import org.opensearch.env.Environment
+import org.opensearch.index.IndexSettings
+import org.opensearch.index.shard.ShardPath
+import org.opensearch.node.Node
+import org.opensearch.plugins.IndexStorePlugin
 
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+import java.io.IOException
+import java.nio.file.Path
+import java.util.{Collections, UUID}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -15,7 +22,10 @@ import scala.jdk.CollectionConverters.*
   * the node setting `aspen.test.system` names in `TestAspenSystems`, instead of a client opened from
   * `aspen.client.config`. That setting must still be non-empty (any value) for the plugin to connect at all, and the
   * `aspen.index.*` allocator settings must parse: `TestCluster` sets them. The index configuration and options come
-  * from the registry, with leases naming the node's id. Releasing a node never shuts down the shared client
+  * from the registry, with leases naming the node's id. Releasing a node never shuts down the shared client.
+  *
+  * Each directory of the `aspen` store type is wrapped in a `TestAspenSystems.CrashableDirectory`, registered under the
+  * system and the node's name, so a test can make the node behave as a crashed process (`TestAspenSystems.crash`)
   */
 class TestAspenPlugin extends AspenEnginePlugin:
   override def getSettings: java.util.List[Setting[?]] =
@@ -25,6 +35,21 @@ class TestAspenPlugin extends AspenEnginePlugin:
     val system = TestAspenSystems.get(TestAspenPlugin.SystemSetting.get(settings))
     Some(new AspenNode(system.client, system.config, system.options.copy(holder = nodeId))(
       using system.executionContext))
+
+  override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
+    val factory = super.getDirectoryFactories.get(AspenStoreSettings.StoreType)
+    val tracking = new IndexStorePlugin.DirectoryFactory:
+      override def newDirectory(indexSettings: IndexSettings, shardPath: ShardPath): Directory =
+        val nodeSettings = indexSettings.getNodeSettings
+        val systemId = TestAspenPlugin.SystemSetting.get(nodeSettings)
+        TestAspenSystems.track(systemId, Node.NODE_NAME_SETTING.get(nodeSettings),
+          factory.newDirectory(indexSettings, shardPath))
+
+      override def newFSDirectory(location: Path, lockFactory: LockFactory, indexSettings: IndexSettings): Directory =
+        factory.newFSDirectory(location, lockFactory, indexSettings)
+
+      override def isDataRemote(indexSettings: IndexSettings): Boolean = factory.isDataRemote(indexSettings)
+    Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenStoreSettings.StoreType, tracking)
 
   override protected def aspenRetryFloor: FiniteDuration = 200.millis
 
@@ -61,5 +86,97 @@ object TestAspenSystems:
       throw new IllegalStateException(s"No in-memory Aspen system registered as \"$id\"")
     s
 
-  /** Forgets a system once its cluster is closed */
-  def unregister(id: String): Unit = systems.remove(id)
+  /** Forgets a system, and the directories its nodes opened, once its cluster is closed */
+  def unregister(id: String): Unit =
+    systems.remove(id)
+    directories.keySet.removeIf(_._1 == id)
+    lockWaits.keySet.removeIf(_._1 == id)
+
+  /** The message of the `IOException` a crashed node's directory fails every write with */
+  val CrashedMessage = "simulated crash: this node's directory no longer writes"
+
+  /** The directories nodes opened and have not closed, by system id and node name */
+  private val directories = new ConcurrentHashMap[(String, String), ConcurrentLinkedQueue[CrashableDirectory]]()
+
+  /** How long each `write.lock` taken through a node's directories took to obtain, by system id and node name */
+  private val lockWaits = new ConcurrentHashMap[(String, String), ConcurrentLinkedQueue[FiniteDuration]]()
+
+  /** Wraps the `AspenDirectory` a node's directory factory returned, and registers it under the node's name */
+  def track(systemId: String, nodeName: String, dir: Directory): Directory =
+    val aspen = dir match
+      case d: AspenDirectory => d
+      case other => throw new IllegalStateException(s"Expected an AspenDirectory, got ${other.getClass.getName}")
+    val wrapped = new CrashableDirectory(aspen, (systemId, nodeName))
+    directories.computeIfAbsent((systemId, nodeName), _ => new ConcurrentLinkedQueue()).add(wrapped)
+    wrapped
+
+  /** Makes node `nodeName` of system `systemId` behave, from now on, as a process that has died: each of its open
+    * directories stops renewing its leases, fails every write (so closing the node commits nothing; deletes are dropped
+    * silently), and no longer releases anything on close (neither the directory nor a lock obtained through it). The
+    * `AspenDirectory`s are left open, their `write.lock` fences held under leases that expire `leaseExpiry` after their
+    * last renewal. The node's translog reaches the same `AspenDirectory` unwrapped, so it too keeps the fence.
+    * Directories the node opens later (after a restart) are not affected
+    */
+  def crash(systemId: String, nodeName: String): Unit =
+    val open = directories.remove((systemId, nodeName))
+    if open != null then
+      open.forEach(_.crash())
+
+  /** How long each `write.lock` node `nodeName` of `systemId` obtained took, oldest first */
+  def writeLockWaits(systemId: String, nodeName: String): Seq[FiniteDuration] =
+    Option(lockWaits.get((systemId, nodeName))).map(_.asScala.toSeq).getOrElse(Seq.empty)
+
+  /** A node's directory: the `AspenDirectory` until `crash`, then a dead process's (see `TestAspenSystems.crash`) */
+  final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
+    @volatile private var crashed = false
+
+    private[TestAspenSystems] def crash(): Unit =
+      crashed = true
+      aspen.stopLeaseRenewal()
+
+    private def ensureAlive(): Unit =
+      if crashed then
+        throw new IOException(CrashedMessage)
+
+    override def obtainLock(name: String): Lock =
+      val start = java.lang.System.nanoTime()
+      val lock = in.obtainLock(name)
+      if name == AspenDirectory.WriteLock then
+        val waited = (java.lang.System.nanoTime() - start).nanos
+        lockWaits.computeIfAbsent(key, _ => new ConcurrentLinkedQueue()).add(waited)
+      new Lock:
+        override def close(): Unit =
+          if !crashed then
+            lock.close()
+
+        override def ensureValid(): Unit = lock.ensureValid()
+
+    override def createOutput(name: String, context: IOContext): IndexOutput =
+      ensureAlive()
+      in.createOutput(name, context)
+
+    override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =
+      ensureAlive()
+      in.createTempOutput(prefix, suffix, context)
+
+    override def sync(names: java.util.Collection[String]): Unit =
+      ensureAlive()
+      in.sync(names)
+
+    override def syncMetaData(): Unit =
+      ensureAlive()
+      in.syncMetaData()
+
+    override def rename(source: String, dest: String): Unit =
+      ensureAlive()
+      in.rename(source, dest)
+
+    /** A dead process deletes nothing, but quietly: the writer's rollback on close would warn of a failed delete */
+    override def deleteFile(name: String): Unit =
+      if !crashed then
+        in.deleteFile(name)
+
+    override def close(): Unit =
+      if !crashed then
+        Option(directories.get(key)).foreach(_.remove(this))
+        in.close()

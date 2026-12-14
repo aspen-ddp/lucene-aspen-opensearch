@@ -1,0 +1,117 @@
+package io.github.aspen_ddp.lucene.opensearch
+
+import io.github.aspen_ddp.lucene.DirectoryOptions
+import org.opensearch.action.index.IndexRequest
+import org.opensearch.action.support.WriteRequest
+import org.opensearch.common.settings.Settings
+
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+
+/** A node's Aspen shards come back after the node restarts, from Aspen alone (the node keeps no Lucene files): after a
+  * clean stop at once, and after a crash once the crashed directories' `write.lock` leases have expired. Three nodes,
+  * so the cluster keeps a cluster manager while one is down; the node stopped holds a shard and is not the cluster
+  * manager
+  */
+class AspenRestartSuite extends AspenOpenSearchSuite:
+  /** Short leases, so a crashed node's `write.lock` is free a few seconds after its renewals stop */
+  private val restartOptions: DirectoryOptions =
+    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 3200.millis)
+
+  private val Shards = 3
+
+  private def aspenIndex(extra: (String, String)*): Settings =
+    val b = Settings.builder()
+      .put("index.number_of_shards", Shards)
+      .put("index.number_of_replicas", 0)
+      .put(AspenEnginePlugin.Enabled.getKey, true)
+    extra.foreach((k, v) => b.put(k, v))
+    b.build()
+
+  private def create(cluster: TestCluster, index: String, settings: Settings): Unit =
+    cluster.client().admin().indices().prepareCreate(index).setSettings(settings).get()
+    cluster.waitForGreen(index)
+
+  /** Indexes `n` documents in one bulk request, waiting until they are searchable */
+  private def indexDocs(cluster: TestCluster, index: String, n: Int): Unit =
+    val bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.WAIT_UNTIL)
+    for i <- 0 until n do
+      bulk.add(new IndexRequest(index).id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+    val response = bulk.get()
+    withClue(response.buildFailureMessage()):
+      response.hasFailures shouldBe false
+
+  private def count(cluster: TestCluster, index: String, preference: Option[String] = None): Long =
+    val search = cluster.client(cluster.clusterManager).prepareSearch(index).setSize(0).setTrackTotalHits(true)
+    preference.foreach(search.setPreference)
+    search.get().getHits.getTotalHits.value()
+
+  /** A shard of `index` and the node holding it, which is not the elected cluster manager */
+  private def victim(cluster: TestCluster, index: String): (Int, Int) =
+    val manager = cluster.clusterManager
+    (0 until Shards).map(s => (s, cluster.nodeOf(index, s))).find(_._2 != manager)
+      .getOrElse(fail(s"Every shard of $index is on the cluster manager"))
+
+  /** The node's shards of `index` */
+  private def shardsOn(cluster: TestCluster, index: String, node: Int): Set[Int] =
+    (0 until Shards).filter(cluster.nodeOf(index, _) == node).toSet
+
+  /** Operations the last recovery of `index`'s `shard` replayed from its translog */
+  private def translogOpsRecovered(cluster: TestCluster, index: String, shard: Int): Int =
+    cluster.client().admin().indices().prepareRecoveries(index).get().shardRecoveryStates().get(index).asScala
+      .find(_.getShardId.id == shard).getOrElse(fail(s"No recovery of $index[$shard]"))
+      .getTranslog.recoveredOperations()
+
+  atest("a node restarted cleanly gets its Aspen shards back with every document"):
+    withCluster(3, restartOptions): cluster =>
+      create(cluster, "clean", aspenIndex())
+      indexDocs(cluster, "clean", 100)
+      val (_, node) = victim(cluster, "clean")
+      val owned = shardsOn(cluster, "clean", node)
+      cluster.stopNode(node)
+      cluster.startNode(node)
+      cluster.waitForGreen("clean")
+      count(cluster, "clean") shouldBe 100
+      shardsOn(cluster, "clean", node) shouldBe owned
+
+  atest("a node restarted after a crash recovers its shards once the lease expires, without retry_failed"):
+    withCluster(3, restartOptions): cluster =>
+      create(cluster, "crash", aspenIndex("index.translog.durability" -> "request"))
+      indexDocs(cluster, "crash", 100)
+      val (_, node) = victim(cluster, "crash")
+      val owned = shardsOn(cluster, "crash", node)
+      val waitsBefore = TestAspenSystems.writeLockWaits(cluster.systemId, cluster.nodeName(node)).size
+      val crashed = System.nanoTime()
+      cluster.crashNode(node)
+      val started = System.nanoTime()
+      cluster.startNode(node)
+      // No reroute: the shards must be allocated within OpenSearch's own retries
+      cluster.waitForGreen("crash", 30.seconds)
+      val green = System.nanoTime()
+      val sinceCrash = (green - crashed).nanos
+      val sinceStart = (green - started).nanos
+      val waits = TestAspenSystems.writeLockWaits(cluster.systemId, cluster.nodeName(node)).drop(waitsBefore)
+      info(s"crash to green ${sinceCrash.toMillis} ms, start to green ${sinceStart.toMillis} ms, " +
+        s"write.lock waits after the restart ${waits.map(_.toMillis).mkString("[", ", ", "]")} ms")
+      count(cluster, "crash") shouldBe 100
+      shardsOn(cluster, "crash", node) shouldBe owned
+      // The fences stay held until a lease expiry (3 s) after the last renewal, at most one interval before the crash
+      sinceCrash should be >= 2500.millis
+      // and the restarted node's recovery waited on it in obtainLock, rather than failing and being retried
+      waits should not be empty
+      waits.max should be >= 1.second
+
+  atest("after a crash, unflushed documents come back from the Aspen translog"):
+    withCluster(3, restartOptions): cluster =>
+      create(cluster, "unflushed", aspenIndex("index.translog.flush_threshold_size" -> "1gb"))
+      indexDocs(cluster, "unflushed", 100)
+      val (shard, node) = victim(cluster, "unflushed")
+      val onShard = count(cluster, "unflushed", Some(s"_shards:$shard"))
+      onShard should be > 0L
+      cluster.crashNode(node)
+      cluster.startNode(node)
+      cluster.waitForGreen("unflushed")
+      count(cluster, "unflushed") shouldBe 100
+      count(cluster, "unflushed", Some(s"_shards:$shard")) shouldBe onShard
+      // Nothing was committed: the crashed node's close could not flush, so every document is replayed
+      translogOpsRecovered(cluster, "unflushed", shard) shouldBe onShard
