@@ -291,6 +291,15 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   in `obtainLock` instead of failing allocations until OpenSearch's retries (`index.allocation.max_retries`) run out.
 - **Remote data (implemented).** `AspenDirectoryFactory.isDataRemote` is true, through the fork's extension point
   (above), so the shard's state is persisted as `REMOTE` and a restarted node does not look for a local Lucene index.
+- **Relocation refused (implemented).** Until copy-free replicas exist (`Todo.txt` item 2), `AspenRelocationDecider`
+  (`aspen_relocation`, registered through `ClusterPlugin.createAllocationDeciders`) refuses moving the shards of
+  `index.aspen.enabled` indices, with the message `shards of index.aspen.enabled indices cannot be relocated yet`:
+  `canRebalance(shard)` and `canMoveAway` are `NO` (the balancer's rebalancing, and moving a shard off a node that may
+  not keep it, such as one excluded by an allocation filter, which therefore keeps its Aspen shards and reports the
+  message in `_cluster/allocation/explain`), and `canAllocate(shard, node)` is `NO` for a started shard, the target of
+  any relocation, including a reroute `move` command (which fails with the message). Initial allocation of an
+  unassigned shard, and a restarted node reopening its own copy, are allowed; `canRemain` is `YES`. Other indices are
+  unaffected.
 - **End-to-end tests (implemented: creating, indexing and searching).** `TestCluster` runs a few OpenSearch nodes
   (`MockNode`s) in the test JVM over one in-memory Aspen system, which `TestAspenPlugin`'s `newAspenNode` finds through
   a test-only node setting (`aspen.test.system`, an id in the `TestAspenSystems` registry); the node's

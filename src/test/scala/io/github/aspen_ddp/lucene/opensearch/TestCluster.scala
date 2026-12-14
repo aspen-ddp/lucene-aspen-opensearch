@@ -42,8 +42,8 @@ final class TestCluster(systemId: String, dataNodes: Int, baseDir: Path, setting
   require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
 
   private val clusterName = s"aspen-test-${UUID.randomUUID()}"
-  private val ports: IndexedSeq[Int] = TestCluster.freePorts(dataNodes)
-  private val nodes: Array[Option[MockNode]] = Array.fill(dataNodes)(None)
+  private var ports: IndexedSeq[Int] = TestCluster.freePorts(dataNodes)
+  private var nodes: Array[Option[MockNode]] = Array.fill(dataNodes)(None)
 
   try
     TestCluster.inParallel((0 until dataNodes).map(i => () => startNode(i, bootstrap = i == 0)))
@@ -61,7 +61,7 @@ final class TestCluster(systemId: String, dataNodes: Int, baseDir: Path, setting
   def isRunning(i: Int): Boolean = nodes(i).nonEmpty
 
   /** The indices of the running nodes */
-  def running: Seq[Int] = (0 until dataNodes).filter(isRunning)
+  def running: Seq[Int] = nodes.indices.filter(isRunning)
 
   /** A client of node `i`, which must be running */
   def client(i: Int = 0): Client = node(i).client()
@@ -103,6 +103,15 @@ final class TestCluster(systemId: String, dataNodes: Int, baseDir: Path, setting
     require(!isRunning(i), s"${nodeName(i)} is already running")
     startNode(i, bootstrap = false)
     waitForNodes()
+
+  /** Starts a new node, seeded from the nodes' transport ports, and waits until it has joined; returns its index */
+  def addNode(): Int =
+    val i = nodes.length
+    ports = ports :+ TestCluster.freePorts(1).head
+    nodes = nodes :+ None
+    startNode(i, bootstrap = false)
+    waitForNodes()
+    i
 
   /** The index of the node holding `index`'s primary of `shard` */
   def nodeOf(index: String, shard: Int): Int =
