@@ -3,7 +3,8 @@
 # pool for shard indexes, installs the plugin zip into two copies of a local OpenSearch distribution, starts two nodes
 # connected to Aspen (a cluster manager and a data node), creates an index.aspen.enabled index with one replica,
 # indexes documents and searches them on the primaries and on the replicas (which read the primaries' Aspen indexes in
-# place), snapshots the index into a file system repository, deletes the index and checks that the cluster manager
+# place), snapshots the index into a file system repository and restores it under a new name (searched on its
+# primaries and replicas, then deleted), deletes the index and checks that the cluster manager
 # deleted its Aspen indexes (aspen_deletions and the cleaner's log line), and checks that the plugin's security policy
 # denied nothing and that Netty's native libraries loaded.
 # Everything lives in a scratch directory under $TMPDIR (or /tmp), removed on exit; every process is stopped on exit.
@@ -159,8 +160,8 @@ for i in $(seq 2 $((docs + 1))); do bulk+='{"index":{"_id":"'"$i"'"}}'$'\n''{"ms
 curl -s --max-time 60 -XPOST "$h/aspen-check/_bulk?refresh=true" -H 'Content-Type: application/x-ndjson' \
   --data-binary "$bulk" | grep -q '"errors":false' || fail "bulk indexing"
 expected=$((docs + 1))
-count() { # preference: the hit count of a match-all search on those copies
-  curl -s --max-time 30 "$h/aspen-check/_search?size=0&preference=$1" | sed -n 's/.*"total":{"value":\([0-9]*\),.*/\1/p'
+count() { # preference [index]: the hit count of a match-all search on those copies
+  curl -s --max-time 30 "$h/${2:-aspen-check}/_search?size=0&preference=$1" | sed -n 's/.*"total":{"value":\([0-9]*\),.*/\1/p'
 }
 on_primary="$(count _primary)"
 [ "$on_primary" = "$expected" ] || fail "the primaries found $on_primary documents, not $expected"
@@ -196,6 +197,40 @@ grep -q '"state":"SUCCESS"' "$scratch/snapshot.out" || { cat "$scratch/snapshot.
 grep -q '"failed":0' "$scratch/snapshot.out" || { cat "$scratch/snapshot.out"; fail "snapshot had failed shards"; }
 echo "Snapshot of index $uuid succeeded"
 
+# Restoring it under a new name gives a new Aspen index per shard, written by OpenSearch's snapshot recovery through
+# the store's AspenDirectory, then served copy-free by a primary and a replica like any Aspen index
+curl -s --max-time 120 -XPOST "$h/_snapshot/check-repo/snap-1/_restore?wait_for_completion=true" "${json[@]}" \
+  -d '{"indices":"aspen-check","rename_pattern":"aspen-check","rename_replacement":"aspen-restored"}' \
+  > "$scratch/restore.out"
+grep -q '"failed":0' "$scratch/restore.out" || { cat "$scratch/restore.out"; fail "restore"; }
+curl -s --max-time 100 "$h/_cluster/health/aspen-restored?wait_for_status=green&timeout=90s" | grep -q '"status":"green"' \
+  || fail "the restored index did not go green"
+curl -s "$h/aspen-restored/_settings?filter_path=**.store.type" | grep -q '"type":"aspen"' \
+  || fail "the restored index's store type is not aspen"
+curl -s "$h/aspen-restored/_settings?filter_path=**.replication.type" | grep -q '"type":"SHARED_STORE"' \
+  || fail "the restored index's replication type is not SHARED_STORE"
+ruuid="$(curl -s "$h/aspen-restored/_settings?filter_path=**.index.uuid" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')"
+[ -n "$ruuid" ] || fail "no index UUID in the restored index's settings"
+restored_primary="$(count _primary aspen-restored)"
+[ "$restored_primary" = "$expected" ] || fail "the restored primaries found $restored_primary documents, not $expected"
+restored_replica=""
+for _ in $(seq 1 50); do
+  restored_replica="$(count _replica aspen-restored)"
+  [ "$restored_replica" = "$expected" ] && break
+  sleep 0.2
+done
+[ "$restored_replica" = "$expected" ] \
+  || fail "the restored replicas found $restored_replica documents, not $expected"
+curl -s --max-time 60 "$h/aspen-restored/_search?q=msg:hello&preference=_replica" | grep -q '"total":{"value":1,' \
+  || fail "a term search on the restored replicas"
+if find "$home/data" "$scratch/os2/data" -path "*/indices/$ruuid/*" \( -name index -o -name translog \) | grep -q .; then
+  fail "a local index or translog directory exists under a restored shard path"
+fi
+curl -s --max-time 60 -XPUT "$h/aspen-restored/_doc/new?refresh=true" "${json[@]}" -d '{"msg":"after restore"}' \
+  | grep -q '"result":"created"' || fail "indexing into the restored index"
+echo "Restored index $ruuid from the snapshot: $expected documents on its primaries and replicas, and writeable"
+curl -s --max-time 60 -XDELETE "$h/aspen-restored" | grep -q '"acknowledged":true' || fail "restored index deletion"
+
 # Native libraries, while the node runs: Netty extracts each to its temp directory and loads it from there
 maps="$(grep -o '[^ /]*\.so' "/proc/$(pgrep -f "$home/jdk/bin/java" | head -1)/maps" 2>/dev/null | sort -u || true)"
 echo "$maps" | grep -q "netty_quiche" || fail "Netty's QUIC native library (quiche) is not loaded"
@@ -230,6 +265,13 @@ done
 [ "$gone" -eq 1 ] || fail "the deleted index's aspen_deletions entry did not go"
 grep -q "$deleted_line" "$log" || fail "no \"deleted the Aspen indexes of index [$uuid]\" in the node log"
 echo "The cluster manager deleted the Aspen indexes of index $uuid"
+restored_deleted=0
+for _ in $(seq 1 60); do
+  if grep -q "deleted the Aspen indexes of index \[$ruuid\]" "$log"; then restored_deleted=1; break; fi
+  sleep 1
+done
+[ "$restored_deleted" -eq 1 ] || fail "the cluster manager did not delete the restored index's Aspen indexes"
+echo "The cluster manager deleted the Aspen indexes of the restored index $ruuid"
 
 logs=("$log" "$scratch/os.out" "$scratch/os2/logs/check-plugin-aspen.log" "$scratch/os2.out")
 if grep -q "Denied\|SecurityException" "${logs[@]}"; then

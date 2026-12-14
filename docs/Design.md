@@ -86,7 +86,8 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
   reach Aspen keeps serving its last point.
 - **Losing the primary's node.** The cluster manager promotes a replica, which takes the index's `write.lock` on the
   directory it already has open and replays the shared translog above the last commit (see "Promotion"): no data is
-  copied, and every acknowledged write is kept. Until `Todo.txt` item 1, a crashed primary's lock is taken only once its
+  copied, and with request durability (`index.translog.durability: request`, the default) every acknowledged write is
+  kept. Until `Todo.txt` item 1, a crashed primary's lock is taken only once its
   lease lapses (30 s by default), during which the shard takes no writes; searches keep being served. With no replica,
   the shard stays red until its node returns, as in stock OpenSearch (allocating it on any node is also item 1).
 - **Losing a replica's node.** Nothing is rebuilt: there is no data to copy. A new replica is placed at once on any
@@ -95,9 +96,10 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
   an explicit value is ignored for these indices (fork section, "Replica allocation for shared stores").
 - **Moving a shard hands over the serving role.** A relocation (reroute `move`, an allocation filter, rebalancing,
   awareness) starts the target as a replica of the same index, then hands the writer role over: the source releases
-  `write.lock`, the target takes it (see "Relocation"). Writes pause briefly and are retried, not failed. Aspen places
-  the data itself, on its own hosts; draining a node with `cluster.routing.allocation.exclude.*` moves no data, and a
-  shard's move takes about the same few seconds whatever its size.
+  `write.lock`, the target takes it (see "Relocation"). No data is copied: Aspen places the data itself, on its own
+  hosts, and draining a node with `cluster.routing.allocation.exclude.*` moves none. Writes pause from the source's
+  flush (operations blocked) to the hand-off and are retried, not failed, so the pause grows with what is unflushed,
+  not with the shard's size; a small shard moved in about 2 s in `AspenRelocationSuite`.
 - **No local disk.** Aspen shards report no local size to the cluster info, so disk-based allocation charges no node
   for holding or receiving them (see "Allocation"); the node-level watermarks still apply, since other indices use the
   node's disk. Index and shard stats still report each shard's full size: its index's size in Aspen, before Aspen's own
@@ -105,8 +107,10 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
 - **Replicas are not backups.** They read the same data, so a deleted index, a bad mapping change or anything else
   written to the primary is on every replica at once, as with any replication, and there is no second copy to fall
   back on for Aspen's own failures. Protect data with Aspen's redundancy (its pools' replication) and OpenSearch
-  snapshots, which read the primary's commits through OpenSearch's own snapshot code
-  (`scripts/check-plugin-aspen.sh` takes one into a file system repository).
+  snapshots, taken and restored by OpenSearch's own snapshot code: a snapshot reads the primary's commits from Aspen,
+  and a restore writes a new Aspen index per shard through the store's `AspenDirectory`, then serves it copy-free
+  like any other (`scripts/check-plugin-aspen.sh` takes one into a file system repository, restores it under a new
+  name, and checks every document on the restored primaries and replicas, and that it takes writes).
 
 What stays as in OpenSearch: shard allocation and its filters (`index.routing.allocation.*`,
 `cluster.routing.allocation.*`), allocation awareness, the same-shard rule (a primary and its replicas on different
@@ -616,7 +620,10 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   `preference=_primary` within 10 s of a `refresh=true` bulk request (the replicas catch up by polling Aspen; a run
   took about half a second). It checks that no local `index` or `translog` directory exists under either node's shard
   paths, takes a snapshot of the index into a file system repository (`path.repo`) and requires it to succeed with no
-  failed shard, checks that quiche is loaded (and reports epoll and zstd-jni), deletes the index, waits for its
+  failed shard, restores it under a new name and requires the restored index green, `aspen` and `SHARED_STORE`, with
+  every document found on its primaries and its replicas, no local `index` or `translog` directory, and a write
+  accepted, then deletes it (and later requires the cleaner's log line for it too). It checks that quiche is loaded
+  (and reports epoll and zstd-jni), deletes the index, waits for its
   `aspen_deletions` entry to appear in the cluster state API (or for the cleaner's `deleted the Aspen indexes of index
   [<uuid>]` log line, should the deletion finish between two polls) and then to go, and requires that log line; it
   fails if the index's UUID could not be read, as every check matching on it would then pass vacuously. It fails on any
