@@ -1,9 +1,10 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, DirectoryOptions, WriterFenced}
-import org.apache.lucene.index.{DirectoryReader, SoftDeletesDirectoryReaderWrapper, Term}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, BlockCache, DirectoryOptions,
+  Prewarm, PrewarmOptions, WriterFenced}
+import org.apache.lucene.index.{DirectoryReader, SegmentReader, SoftDeletesDirectoryReaderWrapper, Term}
 import org.apache.lucene.search.{IndexSearcher, TermQuery}
-import org.apache.lucene.store.AlreadyClosedException
+import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory}
 import org.opensearch.common.lucene.Lucene
 import org.opensearch.index.engine.{Engine, InternalEngine}
 import org.opensearch.index.mapper.{IdFieldMapper, SourceFieldMapper, Uid}
@@ -32,16 +33,22 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
     * same index
     */
   private def withPrimary(body: (EngineFixture, AspenPrimaryEngine, AspenDirectory) => Unit): Future[Assertion] =
+    withPrimaryWarming(fast, Prewarm.warm)(body)
+
+  /** `withPrimary`, with directory `a` opened with `options` and the engine warming through `warm` */
+  private def withPrimaryWarming(options: DirectoryOptions, warm: AspenPrimaryEngine.Warm, indexName: String = testName)
+                                (body: (EngineFixture, AspenPrimaryEngine, AspenDirectory) => Unit)
+      : Future[Assertion] =
     for
-      index <- newIndex()
+      index <- newIndex(indexName)
       _ <- blockingly:
         val pool = new TestThreadPool("aspen-primary-engine")
-        val a = open(index)
+        val a = AspenDirectory.open(index, options)(using executionContext)
         val b = open(index)
         val fixture = EngineFixture(a, pool, Translog.Durability.REQUEST)
         try
           fixture.bootstrap()
-          val engine = fixture.openEngine().asInstanceOf[AspenPrimaryEngine]
+          val engine = fixture.openEngine(warm = warm).asInstanceOf[AspenPrimaryEngine]
           try body(fixture, engine, b)
           finally Try(engine.close())
         finally
@@ -212,3 +219,155 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
     assert(CheckpointUserData.decode(commit) == CheckpointUserData.Decoded(5L, 9L, None))
     assert(CheckpointUserData.decode(java.util.Map.of()) ==
       CheckpointUserData.Decoded(SequenceNumbers.NO_OPS_PERFORMED, SequenceNumbers.NO_OPS_PERFORMED, None))
+
+  /** One call of the engine's warm, summarised while its readers are open */
+  private final case class WarmCall(leavesAreSegmentReaders: Boolean, leavesInAspen: Boolean, segments: Set[String],
+                                    previous: Option[Set[String]], options: PrewarmOptions, duringRecovery: Boolean)
+
+  private def segmentNames(reader: DirectoryReader): Set[String] =
+    reader.leaves.asScala.map(_.reader).collect { case s: SegmentReader => s.getSegmentName }.toSet
+
+  /** A warm that records each call, and the readers it was given */
+  private final class RecordingWarm extends AspenPrimaryEngine.Warm:
+    val calls = new java.util.concurrent.ConcurrentLinkedQueue[WarmCall]()
+    val readers = new java.util.concurrent.ConcurrentLinkedQueue[DirectoryReader]()
+    @volatile var failWith: Option[RuntimeException] = None
+    /** Whether the engine's translog recovery is pending at a call; set by a test that checks it */
+    @volatile var recoveryPending: () => Boolean = () => false
+
+    override def apply(reader: DirectoryReader, previous: Option[DirectoryReader], options: PrewarmOptions): Unit =
+      readers.add(reader)
+      previous.foreach(readers.add)
+      val leaves = reader.leaves.asScala.map(_.reader).toSeq
+      calls.add(WarmCall(leaves.forall(_.isInstanceOf[SegmentReader]),
+        leaves.collect { case s: SegmentReader => s }
+          .forall(s => FilterDirectory.unwrap(s.directory()).isInstanceOf[AspenDirectory]),
+        segmentNames(reader), previous.map(segmentNames), options, recoveryPending()))
+      failWith.foreach(e => throw e)
+
+    def all: Seq[WarmCall] = calls.asScala.toSeq
+
+  atest("the first refresh after recovery warms the whole index, unwrapped to segment readers"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      fixture.index(engine, "doc-1")
+      engine.refresh("test")
+      val calls = warm.all
+      calls should have size 1
+      val call = calls.head
+      call.previous shouldBe None
+      call.segments should not be empty
+      call.leavesAreSegmentReaders shouldBe true
+      call.leavesInAspen shouldBe true
+      call.options shouldBe fast.prewarm
+    }
+
+  atest("later refreshes warm against the previous reader"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      fixture.index(engine, "doc-1")
+      engine.refresh("test")
+      val calls = warm.all
+      calls should have size 2
+      calls(1).previous shouldBe Some(calls(0).segments)
+      calls(1).segments should not equal calls(0).segments
+    }
+
+  atest("a refresh that finds nothing new does not warm"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      engine.refresh("test")
+      engine.refresh("test")
+      warm.all should have size 1
+    }
+
+  atest("refreshes during translog recovery do not warm"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val pool = new TestThreadPool("aspen-primary-engine")
+        val a = open(index)
+        val b = open(index)
+        val oldFixture = EngineFixture(a, pool, Translog.Durability.REQUEST)
+        val newFixture = EngineFixture(b, pool, Translog.Durability.REQUEST)
+        try
+          oldFixture.bootstrap()
+          val oldEngine = oldFixture.openEngine().asInstanceOf[AspenPrimaryEngine]
+          try
+            // Updates make the replay look versions up, which refreshes the internal reader part way
+            (0 until 20).foreach(i => oldFixture.index(oldEngine, s"doc-$i", s"""{"v":1}"""))
+            oldEngine.refresh("test")
+            (0 until 20 by 2).foreach(i => oldFixture.index(oldEngine, s"doc-$i", s"""{"v":2}"""))
+          finally oldEngine.close()
+          val warm = RecordingWarm()
+          val newEngine = new AspenPrimaryEngine(newFixture.config, warm = warm)
+          warm.recoveryPending = () => Try(newEngine.translogManager().ensureCanFlush()).isFailure
+          try
+            val handler = new org.opensearch.index.engine.TranslogHandler(EngineFixture.XContentRegistry,
+              newFixture.shard.indexSettings, newEngine)
+            newEngine.translogManager().recoverFromTranslog(handler, newEngine.getProcessedLocalCheckpoint,
+              Long.MaxValue)
+            // The replay refreshes the internal reader part way, while recovery is pending: none of those warms. The
+            // first refresh once it is done (the recovery's own flush, or the next) warms the whole index
+            newFixture.index(newEngine, "doc-new")
+            newEngine.refresh("test")
+            warm.all should not be empty
+            warm.all.filter(_.duringRecovery) shouldBe empty
+            warm.all.head.previous shouldBe None
+          finally newEngine.close()
+        finally
+          oldFixture.close()
+          newFixture.close()
+          ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+          Try(a.close())
+          Try(b.close())
+    yield succeed
+
+  atest("warming disabled warms nothing"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast.copy(prewarm = PrewarmOptions(maxBytes = 0)), warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      fixture.index(engine, "doc-1")
+      engine.refresh("test")
+      warm.all shouldBe empty
+    }
+
+  atest("a failing warm fails the refresh and releases its readers"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(fast, warm) { (fixture, engine, _) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      // Prewarm logs its own failures; what reaches the engine is AlreadyClosedException from a closing directory,
+      // which InternalEngine treats as an assertion on an open engine, so another failure stands in for it here
+      warm.failWith = Some(new IllegalStateException("injected warm failure"))
+      fixture.index(engine, "doc-1")
+      intercept[Exception](engine.refresh("test"))
+      warm.failWith = None
+      engine.close()
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+    }
+
+  /** The off-heap bytes the block cache holds after a primary indexes `docs` documents and refreshes once */
+  private def cachedAfterRefresh(prewarm: PrewarmOptions, docs: Int): Future[Long] =
+    val cache = new BlockCache(64L * 1024 * 1024, None, 1024)
+    val options = fast.copy(blockCache = cache, blockSize = 1024, readAheadBlocks = 0, prewarm = prewarm)
+    @volatile var used = 0L
+    withPrimaryWarming(options, Prewarm.warm, s"$testName-${prewarm.maxBytes}") { (fixture, engine, _) =>
+      (0 until docs).foreach(i => fixture.index(engine, f"warm-doc-$i%010d"))
+      engine.refresh("test")
+      used = cache.memoryStats.used
+    }.map(_ => used)
+
+  atest("a refresh fills the block cache with the new segment's warmed files"):
+    for
+      warmed <- cachedAfterRefresh(PrewarmOptions(), 500)
+      cold <- cachedAfterRefresh(PrewarmOptions(maxBytes = 0), 500)
+    yield
+      withClue(s"cached bytes warmed $warmed, cold $cold: "):
+        warmed should be > cold

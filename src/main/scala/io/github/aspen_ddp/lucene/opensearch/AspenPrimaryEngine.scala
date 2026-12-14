@@ -1,12 +1,14 @@
 package io.github.aspen_ddp.lucene.opensearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenNrtPublisher, WriterFenced}
-import org.apache.lucene.index.SegmentInfos
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenNrtPublisher, Prewarm, PrewarmOptions, WriterFenced}
+import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, SegmentInfos}
 import org.apache.lucene.search.ReferenceManager
+import org.opensearch.common.lucene.index.OpenSearchDirectoryReader
 import org.opensearch.index.engine.{Engine, EngineConfig, EngineCreationFailureException, InternalEngine}
 import org.opensearch.index.translog.listener.TranslogEventListener
 
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 
 /** The engine of an Aspen primary: OpenSearch's `InternalEngine`, whose every internal refresh also publishes the
   * writer's point as the index's NRT checkpoint (`AspenNrtPublisher`), which read-only replicas on other nodes open in
@@ -36,11 +38,24 @@ import java.io.IOException
   * for the holder's lease as before (a relocation's aborted hand-off); a lower term, an engine built from a stale
   * cluster state, fails `EngineCreationFailureException` at once
   *
+  * Each internal refresh that brings new segments also warms them (`Prewarm`, within the shard directory's
+  * `prewarm` limits), after publishing, so replicas are not held up. The internal reference manager is the one to
+  * hook: `InternalEngine`'s external manager refreshes it, then swaps in its reader, so the warm completes before
+  * searches see the reader, as `AspenNrtReaderManager` warms replicas' readers before showing them. The first warm
+  * after the engine opens (after a restart, promotion or relocation) covers the whole index, as a replica's first
+  * reader does; refreshes during translog recovery do not warm, so the replay is not slowed. The engine keeps a
+  * reference to the last reader it warmed, and each warm covers the segments that reader did not have. The cost: an
+  * internal refresh that a realtime get or a flush triggers waits for the warm too, up to `prewarm.timeout`. With
+  * warming disabled no listener is registered.
+  *
   * @param translogEventListener told of translog events, as `InternalEngine`'s
+  * @param warm                  warms a new reader's segments that the previous reader did not have (`Prewarm.warm`;
+  *                              tests record the calls)
   */
 final class AspenPrimaryEngine(config: EngineConfig,
                                translogEventListener: TranslogEventListener =
-                                 TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER)
+                                 TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER,
+                               warm: AspenPrimaryEngine.Warm = Prewarm.warm)
     extends InternalEngine(AspenPrimaryEngine.fenceOtherWriters(config), translogEventListener):
 
   /** Set once the engine begins to close or fail: publishing stops, and its failures are ignored */
@@ -80,6 +95,46 @@ final class AspenPrimaryEngine(config: EngineConfig,
     override def afterRefresh(didRefresh: Boolean): Unit =
       if didRefresh || retry || publisherLock.synchronized(publisher == null) then publish()
   )
+
+  /** The last internal reader warmed, referenced (acquired) until a newer one replaces it or the engine stops; null
+    * before the first warm. Taken with `getAndSet` by whoever releases it, so it is released exactly once
+    */
+  private val lastWarmed = AtomicReference[OpenSearchDirectoryReader](null)
+
+  if aspenDirectory.options.prewarm.enabled then
+    val internal = getReferenceManager(Engine.SearcherScope.INTERNAL)
+    internal.addListener(new ReferenceManager.RefreshListener:
+      override def beforeRefresh(): Unit = ()
+
+      override def afterRefresh(didRefresh: Boolean): Unit =
+        if !stopping && !recoveryPending then warmNewSegments(internal)
+    )
+
+  /** Warms the internal reader's segments that the last reader warmed did not have, then keeps it as the last one.
+    * Runs inside the internal reader manager's refresh, after publishing. A failure of the warm (lucene-aspen's
+    * `Prewarm` logs its own; `AlreadyClosedException` from a closing directory propagates) releases the reader and
+    * propagates
+    */
+  private def warmNewSegments(internal: ReferenceManager[OpenSearchDirectoryReader]): Unit =
+    val current = internal.acquire()
+    val previous = lastWarmed.get
+    if current eq previous then
+      internal.release(current)
+    else
+      try warm(FilterDirectoryReader.unwrap(current), Option(previous).map(FilterDirectoryReader.unwrap),
+        aspenDirectory.options.prewarm)
+      catch
+        case e: Throwable =>
+          internal.release(current)
+          throw e
+      Option(lastWarmed.getAndSet(current)).foreach(_.decRef())
+      if stopping then releaseLastWarmed()
+
+  /** Releases the last reader warmed, if any; called once the engine stops */
+  private def releaseLastWarmed(): Unit =
+    Option(lastWarmed.getAndSet(null)).foreach: r =>
+      try r.decRef()
+      catch case e: Exception => logger.debug(s"Releasing the last warmed reader of ${shardId}", e)
 
   /** Whether the engine's translog recovery is still to run or running */
   private def recoveryPending: Boolean =
@@ -130,13 +185,20 @@ final class AspenPrimaryEngine(config: EngineConfig,
 
   override def close(): Unit =
     closePublisher()
+    if lastWarmed != null then releaseLastWarmed()
     super.close()
 
   override def failEngine(reason: String, failure: Exception): Unit =
     closePublisher()
+    if lastWarmed != null then releaseLastWarmed()
     super.failEngine(reason, failure)
 
 object AspenPrimaryEngine:
+  /** Warms the segments of a reader (the first) that the previous reader (the second) did not have, within the
+    * options' limits: `Prewarm.warm`'s shape
+    */
+  type Warm = (DirectoryReader, Option[DirectoryReader], PrewarmOptions) => Unit
+
   /** Sets the store directory's lock token to the engine's primary term, takes the shard's `write.lock` through it and
     * releases it, so that every earlier holder is fenced; gives `config` back. A higher term than the fence's takes
     * the lock at once, without waiting for a live holder's lease (the holder is fenced); an equal term waits for a live

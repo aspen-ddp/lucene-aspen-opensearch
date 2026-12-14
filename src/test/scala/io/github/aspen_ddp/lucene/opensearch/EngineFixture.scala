@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene.opensearch
 
+import io.github.aspen_ddp.lucene.Prewarm
 import org.apache.logging.log4j.LogManager
 import org.apache.lucene.analysis.standard.StandardAnalyzer
 import org.apache.lucene.document.{Field, NumericDocValuesField, StoredField}
@@ -91,9 +92,11 @@ final class EngineFixture(dir: Directory, threadPool: ThreadPool, durability: Tr
   /** Opens an engine on the shard and recovers it from its translog, as `EngineTestCase.createEngine` does
     *
     * @param listener told of translog events after the engine's own listener
+    * @param warm     warms the engine's new readers (tests record the calls)
     */
-  def openEngine(listener: TranslogEventListener = TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER): InternalEngine =
-    val engine = new AspenPrimaryEngine(config, listener)
+  def openEngine(listener: TranslogEventListener = TranslogEventListener.NOOP_TRANSLOG_EVENT_LISTENER,
+                 warm: AspenPrimaryEngine.Warm = Prewarm.warm): InternalEngine =
+    val engine = new AspenPrimaryEngine(config, listener, warm)
     val handler = new TranslogHandler(EngineFixture.XContentRegistry, shard.indexSettings, engine)
     engine.translogManager().recoverFromTranslog(handler, engine.getProcessedLocalCheckpoint, Long.MaxValue)
     engine

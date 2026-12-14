@@ -46,7 +46,7 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
                            (body: (AspenEnginePlugin, String) => T): T =
     withPluginEnv(plugin, settings)((p, env) => body(p, env.nodeId))
 
-  /** `withPlugin`, giving `body` the node environment, on `home` if given (which is then kept: the caller removes it) */
+  /** `withPlugin`, giving `body` the node environment, on `existingHome` if given (kept: the caller removes it) */
   private def withPluginEnv[T](plugin: AspenEnginePlugin, settings: Settings.Builder = configured,
                                existingHome: Option[Path] = None)
                               (body: (AspenEnginePlugin, NodeEnvironment) => T): T =

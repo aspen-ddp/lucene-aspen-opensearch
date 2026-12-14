@@ -138,7 +138,8 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
           throw e
 
   /** The options of the node's shard directories: leases naming `nodeId`, the node's block cache (or
-    * `BlockCache.shared`) and its warming limits. Fails `IllegalStateException` before `createComponents` has built them
+    * `BlockCache.shared`) and its warming limits. Fails `IllegalStateException` before `createComponents` has built
+    * them
     */
   protected final def nodeDirectoryOptions(nodeId: String): DirectoryOptions =
     val (cache, prewarm) = nodeCache.getOrElse(throw new IllegalStateException(
@@ -173,8 +174,8 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
       (p: XContentParser) => AspenDeletions.fromXContent(p)))
 
   /** Releases the node's Aspen client if it connected, then closes the node's own block cache (never
-    * `BlockCache.shared`), best-effort: nothing depends on either (crash-only; a dead process's disk tier lock is dropped
-    * by the OS)
+    * `BlockCache.shared`), best-effort: nothing depends on either (crash-only; a dead process's disk tier lock is
+    * dropped by the OS)
     */
   override def close(): Unit =
     aspenConnection.foreach(_.close())
