@@ -1,0 +1,81 @@
+package io.github.aspen_ddp.lucene.opensearch
+
+import org.opensearch.Version
+import org.opensearch.cluster.{AbstractNamedDiffable, ClusterState, NamedDiff}
+import org.opensearch.cluster.metadata.Metadata
+import org.opensearch.core.common.io.stream.{StreamInput, StreamOutput}
+import org.opensearch.core.xcontent.{ToXContent, XContentBuilder, XContentParser}
+
+import java.util.EnumSet
+import scala.jdk.CollectionConverters.*
+
+/** The Aspen indices awaiting deletion of their shards' Aspen indexes, kept in cluster state by the elected cluster
+  * manager (`AspenIndexCleaner`): each deleted `index.aspen.enabled` index's UUID and shard count, which index
+  * tombstones do not carry. Persisted with the gateway metadata, so a full cluster restart keeps it; not in snapshots
+  * nor in the cluster state API. See "Deleting Aspen indexes" in docs/Design.md
+  *
+  * @param pending index UUID to number of shards
+  */
+final case class AspenDeletions(pending: Map[String, Int])
+    extends AbstractNamedDiffable[Metadata.Custom] with Metadata.Custom:
+
+  override def getWriteableName: String = AspenDeletions.TYPE
+
+  /** As other customs added in 3.x: every node of a cluster on the fork runs at least 3.0 */
+  override def getMinimalSupportedVersion: Version = Version.V_3_0_0
+
+  override def context(): EnumSet[Metadata.XContentContext] = EnumSet.of(Metadata.XContentContext.GATEWAY)
+
+  override def writeTo(out: StreamOutput): Unit =
+    out.writeVInt(pending.size)
+    pending.toSeq.sorted.foreach: (uuid, shards) =>
+      out.writeString(uuid)
+      out.writeVInt(shards)
+
+  override def toXContent(builder: XContentBuilder, params: ToXContent.Params): XContentBuilder =
+    builder.startObject(AspenDeletions.PendingField)
+    pending.toSeq.sorted.foreach((uuid, shards) => builder.field(uuid, shards))
+    builder.endObject()
+
+  /** With `entries` added; an index UUID already pending keeps its entry. `this` when nothing is new */
+  def adding(entries: Map[String, Int]): AspenDeletions =
+    val fresh = entries.filter((uuid, _) => !pending.contains(uuid))
+    if fresh.isEmpty then this else AspenDeletions(pending ++ fresh)
+
+  /** Without `uuid`'s entry; `this` when there is none */
+  def removing(uuid: String): AspenDeletions =
+    if pending.contains(uuid) then AspenDeletions(pending - uuid) else this
+
+object AspenDeletions:
+  val TYPE: String = "aspen_deletions"
+
+  private val PendingField = "pending"
+
+  val Empty: AspenDeletions = AspenDeletions(Map.empty)
+
+  /** `state`'s pending deletions; none when the custom is absent */
+  def get(state: ClusterState): AspenDeletions =
+    Option(state.metadata.custom[AspenDeletions](TYPE)).getOrElse(Empty)
+
+  /** `state` with its pending deletions replaced by `deletions`; `state` itself when they are unchanged */
+  def put(state: ClusterState, deletions: AspenDeletions): ClusterState =
+    if get(state) eq deletions then
+      state
+    else
+      ClusterState.builder(state).metadata(Metadata.builder(state.metadata).putCustom(TYPE, deletions)).build()
+
+  def read(in: StreamInput): AspenDeletions =
+    val n = in.readVInt()
+    AspenDeletions((0 until n).map(_ => in.readString() -> in.readVInt()).toMap)
+
+  def readDiff(in: StreamInput): NamedDiff[Metadata.Custom] =
+    AbstractNamedDiffable.readDiffFrom(classOf[Metadata.Custom], TYPE, in)
+
+  /** Reads what `toXContent` wrote, the parser on the custom's opening brace (as `Metadata` reads customs) or before it */
+  def fromXContent(parser: XContentParser): AspenDeletions =
+    val fields = parser.map().asScala
+    val entries = fields.get(PendingField) match
+      case Some(m: java.util.Map[?, ?]) => m.asScala.map((k, v) => k.toString -> v.asInstanceOf[Number].intValue).toMap
+      case None => Map.empty[String, Int]
+      case Some(other) => throw new IllegalArgumentException(s"$TYPE.$PendingField is not an object: $other")
+    AspenDeletions(entries)

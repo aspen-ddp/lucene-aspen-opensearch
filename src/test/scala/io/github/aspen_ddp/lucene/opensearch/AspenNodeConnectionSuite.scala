@@ -2,7 +2,8 @@ package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, IndexConfig}
 import org.opensearch.cluster.metadata.IndexMetadata
-import org.opensearch.common.settings.Settings
+import org.opensearch.cluster.service.ClusterService
+import org.opensearch.common.settings.{ClusterSettings, Settings}
 import org.opensearch.common.util.io.IOUtils
 import org.opensearch.core.index.Index
 import org.opensearch.core.index.shard.ShardId
@@ -48,7 +49,9 @@ class AspenNodeConnectionSuite extends AspenOpenSearchSuite:
     val env = TestEnvironment.newEnvironment(s)
     val nodeEnv = new NodeEnvironment(s, env)
     try
-      plugin.createComponents(null, null, null, null, null, null, env, nodeEnv, null, null, null)
+      // Never started: createComponents only registers the index cleaner on it
+      val clusterService = new ClusterService(s, new ClusterSettings(s, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS), null)
+      plugin.createComponents(null, clusterService, null, null, null, null, env, nodeEnv, null, null, null)
       body(plugin, nodeEnv.nodeId)
     finally
       Try(plugin.close())

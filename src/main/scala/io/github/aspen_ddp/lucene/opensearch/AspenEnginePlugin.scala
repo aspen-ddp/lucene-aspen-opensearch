@@ -3,11 +3,13 @@ package io.github.aspen_ddp.lucene.opensearch
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
 import org.opensearch.cluster.routing.allocation.decider.AllocationDecider
 import org.opensearch.common.settings.ClusterSettings
-import org.opensearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata, IndexNameExpressionResolver}
+import org.opensearch.cluster.NamedDiff
+import org.opensearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata, IndexNameExpressionResolver, Metadata}
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.{Setting, Settings}
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry
-import org.opensearch.core.xcontent.NamedXContentRegistry
+import org.opensearch.core.ParseField
+import org.opensearch.core.xcontent.{NamedXContentRegistry, XContentParser}
 import org.opensearch.env.{Environment, NodeEnvironment}
 import org.opensearch.index.{IndexModule, IndexSettings}
 import org.opensearch.index.shard.IndexSettingProvider
@@ -66,6 +68,8 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
         aspenRetryFloor, aspenConnectWait)
       aspenConnection = Some(connection)
       connection.start()
+    // On every node, whether or not it has a client: it acts only while the node is the elected cluster manager
+    clusterService.addListener(new AspenIndexCleaner(clusterService, threadPool, () => aspenNode()))
     Collections.emptyList[Object]()
 
   /** The least time between a failed connection attempt and the next; tests shorten it */
@@ -104,6 +108,17 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin w
   override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenStoreSettings.StoreType,
       AspenDirectoryFactory(() => aspenNode()))
+
+  /** `AspenDeletions`, the cluster-state custom of Aspen indices awaiting deletion, and its diff */
+  override def getNamedWriteables: java.util.List[NamedWriteableRegistry.Entry] =
+    java.util.List.of(
+      new NamedWriteableRegistry.Entry(classOf[Metadata.Custom], AspenDeletions.TYPE, AspenDeletions.read(_)),
+      new NamedWriteableRegistry.Entry(classOf[NamedDiff[?]], AspenDeletions.TYPE, AspenDeletions.readDiff(_)))
+
+  /** `AspenDeletions` as the gateway persists it */
+  override def getNamedXContent: java.util.List[NamedXContentRegistry.Entry] =
+    java.util.List.of(new NamedXContentRegistry.Entry(classOf[Metadata.Custom], new ParseField(AspenDeletions.TYPE),
+      (p: XContentParser) => AspenDeletions.fromXContent(p)))
 
   /** Refuses relocating Aspen shards until replicas exist, see `AspenRelocationDecider` */
   override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)

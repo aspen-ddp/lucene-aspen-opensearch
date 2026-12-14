@@ -72,6 +72,11 @@ final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, set
   /** The cluster state, as the elected cluster manager has it */
   def state: ClusterState = client(running.head).admin().cluster().prepareState().get().getState
 
+  /** The cluster state the elected cluster manager has applied, read from its `ClusterService`: unlike `state` (the
+    * cluster state API), it has the metadata customs that are not returned by the API, such as `AspenDeletions`
+    */
+  def appliedState: ClusterState = clusterService(clusterManager).state
+
   /** Waits until `index` is green, failing after `timeout` */
   def waitForGreen(index: String, timeout: FiniteDuration = TestCluster.Timeout): Unit =
     waitForStatus(index, ClusterHealthStatus.GREEN, timeout)

@@ -9,7 +9,7 @@ where they and this document differ, this document and the code are current.
 and `AspenTranslogManager`, tested at the engine level on an in-memory Aspen system, crash and takeover included. It
 was specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`, revising
 `2026-12-12-opensearch-translog-design.md`. The store plugin is partly implemented (the `aspen` store type, the node's
-client and a directory per shard; index deletion and allocation are planned); copy-free replicas and fast failover are
+client, a directory per shard and index deletion; allocation is planned); copy-free replicas and fast failover are
 planned, outlined below and in `Todo.txt` (items 1 to 3).
 
 ## What it is
@@ -245,7 +245,7 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
 
 An `IndexStorePlugin` whose directory factory returns an `AspenDirectory` per shard, enabled by the same index setting
 as the engine; one `AspenClient` per node from node settings; a fixed mapping from shard (index UUID, shard number) to
-Aspen index, created at the shard's first allocation and deleted with the OpenSearch index (deletion **planned**).
+Aspen index, created at the shard's first allocation and deleted with the OpenSearch index by the cluster manager.
 Relocation and restarts reopen the index and replay the translog instead of copying files. See `Todo.txt` item 1 and
 `docs/superpowers/specs/2026-12-13-store-plugin-design.md`.
 
@@ -320,6 +320,43 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   any relocation, including a reroute `move` command (which fails with the message). Initial allocation of an
   unassigned shard, and a restarted node reopening its own copy, are allowed; `canRemain` is `YES`. Other indices are
   unaffected.
+- **Deleting Aspen indexes (implemented).** Driven only by the elected cluster manager, from cluster state, so it
+  survives crashes and cluster-manager failover; a node dropping a shard (relocation, a node leaving) deletes nothing.
+  Every node registers an `AspenIndexCleaner` (`ClusterStateListener`, in `createComponents`, whether or not the node
+  has a client), which acts only while its node is the elected cluster manager:
+  - Index tombstones carry no shard count, so the plugin keeps a `Metadata.Custom`, `AspenDeletions` (type
+    `aspen_deletions`): the deleted Aspen indices awaiting deletion of their Aspen indexes, as index UUID to shard
+    count. It is registered through `getNamedWriteables` (the custom and its `NamedDiff`) and `getNamedXContent`, its
+    context is `GATEWAY` only (persisted with the global metadata across full cluster restarts; not in snapshots, and
+    not returned by the cluster state API, which drops customs without the `API` context), and its minimal supported
+    version is 3.0.0 (every node of a cluster on the fork is at least 3.0). The fields of its x-content are
+    `{"pending": {"<uuid>": <shards>, ...}}`.
+  - When an applied cluster state deletes `index.aspen.enabled` indices (`ClusterChangedEvent.indicesDeleted`, with
+    the shard count from the previous state's `IndexMetadata`; indices deleted while the previous state was not yet
+    recovered have none and are skipped), the cleaner submits one `ClusterStateUpdateTask` adding them. If it fails
+    while the node is still cluster manager it is resubmitted; otherwise that is the known gap (Open work).
+  - For each pending entry not already being deleted on this node (an in-memory map, cleared when the node stops
+    being cluster manager), on the `generic` pool (never the applier thread, as `aspenNode()` may wait up to 30 s for
+    Aspen), it deletes `opensearch/<uuid>/<n>` for every shard number with `AspenIndex.delete`. `NoSuchIndex` counts
+    as done; a done shard is not tried again. The delete is unforced, retried every second while `IndexInUse` (a
+    shard still closing holds its lease, as does a crashed node's lease until it expires), until `leaseExpiry + 5 s`
+    have passed since this node first saw the entry (`AspenIndexCleaner.ForceMargin`), then forced: OpenSearch has
+    deleted the index, so fencing a straggler that has not noticed is correct (logged at info). Any other failure,
+    an unreachable Aspen system included, is retried with backoff from 1 s doubling to 30 s, indefinitely, logged at
+    warn. When every shard is done it submits a task removing the entry, and forgets the entry once that state is
+    applied. Both tasks are idempotent: adding a pending UUID or removing an absent one leaves the state unchanged.
+  - A newly elected cluster manager processes every entry already pending (after a failover or a full restart),
+    starting its own force clock, as leases may still be live; shards already deleted fail `NoSuchIndex` at once. A
+    deletion started under an earlier term of the node as cluster manager stops at its next step and submits nothing.
+  - A cluster manager without `aspen.client.config` warns once per entry, naming the setting, and tries again on the
+    next cluster state change. Operational requirement (as above): every cluster-manager-eligible node needs the
+    client settings.
+
+  `AspenDeletionSuite` (short leases: 3 s expiry) deletes an index and finds every shard's Aspen index gone and the
+  entry removed; does the same with one shard unassigned (its node stopped); stops the elected cluster manager while a
+  crashed node's lease keeps a deletion pending (five nodes, so a majority remains), and the new cluster manager
+  completes it; deletes past a straggler's renewing lease with a forced delete, about `leaseExpiry + 5 s` (8.1 s)
+  after the deletion; and deletes a non-Aspen index together with an Aspen one, adding only the Aspen one's entry.
 - **End-to-end tests (implemented: creating, indexing and searching).** `TestCluster` runs a few OpenSearch nodes
   (`MockNode`s) in the test JVM over one in-memory Aspen system, which `TestAspenPlugin`'s `newAspenNode` finds through
   a test-only node setting (`aspen.test.system`, an id in the `TestAspenSystems` registry); the node's
@@ -334,8 +371,8 @@ Relocation and restarts reopen the index and replay the translog instead of copy
   `TestAspenSystems.crash` stops its lease renewal and makes it fail writes (so closing the node cannot commit, as a
   dead process would not) and release nothing on close, leaving the fence held. Each restart gets every document back
   (after the crash, unflushed ones from the translog), on the same node, without a reroute.
-- **Planned:** deleting a shard's Aspen index with its OpenSearch index (by the elected cluster manager), placing Aspen
-  shards only on nodes with a client (an allocation decider), and the cluster tests of relocation and deletion.
+- **Planned:** placing Aspen shards only on nodes with a client (an allocation decider), and the cluster tests of
+  relocation.
 
 ## Copy-free replicas and promotion (planned)
 
@@ -383,3 +420,18 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 
 See `Todo.txt`, in priority order: the store plugin, copy-free replicas and promotion, failover in seconds, caches and
 prewarming, and upstream OpenSearch changes. Each item lists what it needs from lucene-aspen.
+
+Known gaps in deleting Aspen indexes (see "Deleting Aspen indexes" under the store plugin), both left open; the remedy
+for both is an orphan sweep run by the cluster manager, deleting any `opensearch/<uuid>/*` Aspen index whose UUID is
+neither an index in cluster state nor pending in `AspenDeletions` (it needs a way to list lucene-aspen's registry by
+prefix):
+- **A cluster manager crash between the deletion and its entry.** If the cluster manager fails after the index
+  deletion commits but before the task adding the entry commits, the index's Aspen indexes are leaked: the next
+  cluster manager applied the deletion as a follower, when the cleaner does nothing, and it does not see it again.
+- **A shard opened from a stale cluster state.** `newDirectory` creates a shard's Aspen index when it finds none, so a
+  node that creates a shard from a cluster state older than the deletion, after the cleaner deleted that shard's Aspen
+  index, leaves a fresh, empty one, which the cleaner (having counted that shard done) does not delete again. The
+  window is small: the cleaner starts only once the entry's cluster state is published, which follows the deletion's
+  publication, and a publication completes when every node has applied it or `cluster.publish.timeout` (30 s) has
+  passed. So only a node lagging behind the deletion by more than the publish timeout, which is removed from the
+  cluster after `cluster.follower_lag.timeout` (90 s), can open such a shard.
