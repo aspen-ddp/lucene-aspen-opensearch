@@ -197,23 +197,23 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     checkpoint is past the last commit's) or all of them. `getTranslogGeneration` is the segment of the last write.
   - *Retention.* `trimUnreferencedReaders` (after each flush's commit and each sync, from the engine) and
     `trimUnreferencedTranslogFiles` (after recovery; failures go to the event listener as in
-    `InternalTranslogManager`) trim the log before the first op, in log order, above
-    `min(safe commit's local checkpoint, setMinSeqNoToKeep's value - 1)`, or to the log's end if there is none.
-    `setMinSeqNoToKeep` keeps the ops from its value on and never goes backwards, as in `RemoteFsTranslog` (the 12-13
-    spec says "above the value"; OpenSearch's callers pass the first sequence number still needed). The target is
-    lowered to the first position of any open snapshot. If it passes the last durable global-checkpoint record, the
-    trim first waits for a record after the target to be durable: one already in flight (a sync's, or another trim's
-    copy), else the newest value known (the last synced one, or a newer one of a sync record in flight) re-appended
-    at the current term. A trim can commit in Aspen before a batch in flight,
-    so without this a crash could leave no durable record, and the provider's tail read would fail. Trim
-    markers are never re-appended: a marker covers only ops before itself, so once the log is trimmed past it no
-    retained op matches it. `OpIndex` and the read window drop what goes before `AspenLog.trimBefore` runs, so a
-    snapshot opened meanwhile never reads it; a trim whose target has not moved since the last one writes nothing.
-    A failed or timed-out trim does not break the log (it keeps the records), but it is not swallowed either: from
-    `trimUnreferencedTranslogFiles` and `rollTranslogGeneration` it goes to the event listener's `onFailure`, which
-    fails the engine, as in `InternalTranslogManager`; from `trimUnreferencedReaders` it is thrown to the engine: a
-    flush that called it fails, and after a sync it is the event listener's failure, thrown to the sync's caller. The re-append's failure breaks the log, as a sync's does. Retention by
-    size and age is not applied (see the 12-13 spec, "Retention").
+    `InternalTranslogManager`) trim the log before the first op, in log order, above `min(safe commit's local
+    checkpoint, setMinSeqNoToKeep's value - 1)`, or to the log's end if there is none. `setMinSeqNoToKeep` keeps the
+    ops from its value on and never goes backwards, as in `RemoteFsTranslog` (the 12-13 spec says "above the value";
+    OpenSearch's callers pass the first sequence number still needed). The target is lowered to the first position of
+    any open snapshot. If it passes the last durable global-checkpoint record, the trim first waits for a record after
+    the target to be durable: one already in flight (a sync's, or another trim's copy), else the newest value known
+    (the last synced one, or a newer one of a sync record in flight) re-appended at the current term. A trim can
+    commit in Aspen before a batch in flight, so without this a crash could leave no durable record, and the
+    provider's tail read would fail. Trim markers are never re-appended: a marker covers only ops before itself, so
+    once the log is trimmed past it no retained op matches it. `OpIndex` and the read window drop what goes before
+    `AspenLog.trimBefore` runs, so a snapshot opened meanwhile never reads it; a trim whose target has not moved since
+    the last one writes nothing. A failed or timed-out trim does not break the log (it keeps the records), but it is
+    not swallowed either: from `trimUnreferencedTranslogFiles` and `rollTranslogGeneration` it goes to the event
+    listener's `onFailure`, which fails the engine, as in `InternalTranslogManager`; from `trimUnreferencedReaders` it
+    is thrown to the engine: a flush that called it fails, and after a sync it is the event listener's failure, thrown
+    to the sync's caller. The re-append's failure breaks the log, as a sync's does. Retention by size and age is not
+    applied (see the 12-13 spec, "Retention").
   - *Rolling.* `rollTranslogGeneration` syncs (without telling the event listener) and trims, as
     `Translog.rollGeneration` syncs: the flush that calls it before committing then commits with a fresh last synced
     global checkpoint, so the commit is the safe one at once and the trim after it frees what it covers.
@@ -223,14 +223,13 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     manager's fields, never held across a call into OpenSearch. They are taken in that order. `add` holds the
     engine's read lock, as `Translog.add` does.
 - The log is fenced by the shard's `write.lock`, which the engine's `IndexWriter` holds; a primary that was taken over
-  can append nothing, and its successor replays every operation it acknowledged. `AspenEngineCrashSuite` checks this on
-  two directories over one index: an engine indexing from 8 threads, flushed once, stops renewing its lease without
-  closing; once the lease expires an engine on the other directory recovers every acknowledged operation (with
-  `Durability.ASYNC`, every one synced), its persisted local checkpoint at the max sequence number and the old engine's
-  last synced global checkpoint. With `Durability.REQUEST` no sync follows the indexing and each batch lingers past the
-  takeover, so an op acknowledged before it was durable would be fenced and missing. The old engine's next append fails
-  `WriterFenced`, which becomes its translog's tragic exception, reaches the event listener and fails the engine, so it
-  cannot flush; the new engine sees none of it.
+  can append nothing, and its successor replays every operation it acknowledged. `AspenEngineCrashSuite` checks this
+  on two directories over one index: an engine indexing from many threads stops renewing its lease without closing,
+  and once the lease expires an engine on the other directory recovers. With `Durability.REQUEST` every acknowledged
+  op survives, though no sync follows the indexing and each batch lingers past the takeover (an ack that did not wait
+  for durability would be fenced and missing); with `Durability.ASYNC` every synced op survives, and the unsynced ops
+  lost, if any, are the last ones in log order. The old engine's next append fails `WriterFenced`, its translog's
+  tragic exception, which fails the engine so it cannot flush; the new engine sees none of it.
 - No work-arounds: no reflection and no local translog files, through the fork's translog provider.
 
 ## The store plugin (planned)

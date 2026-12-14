@@ -56,7 +56,8 @@ class OpIndexSuite extends AnyFunSuite with Matchers:
         Op(LogPosition(offset / 100, offset % 100), random.nextInt(25).toLong, 1L + random.nextInt(4))
       val trims = Seq.fill(random.nextInt(8)):
         val before = random.nextInt(offset + 2)
-        val t = TrimRecord(1L + random.nextInt(5), random.nextInt(27).toLong - 1, LogPosition(before / 100, before % 100))
+        val appliesBefore = LogPosition(before / 100, before % 100)
+        val t = TrimRecord(1L + random.nextInt(5), random.nextInt(27).toLong - 1, appliesBefore)
         (t, t.appliesBefore)
       val from = random.nextInt(25).toLong
       val to = from + random.nextInt(25)

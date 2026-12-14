@@ -53,7 +53,10 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
         val oldFixture = EngineFixture(a, pool, durability, provider)
         val newFixture = EngineFixture(b, pool, durability)
         try
-          oldFixture.bootstrap()
+          // Bootstrapped through a default provider: `provider`'s options (a long linger) are for the engine only
+          val boot = EngineFixture(a, pool, durability)
+          try boot.bootstrap()
+          finally boot.close()
           val failures = FailureRecorder()
           val oldEngine = oldFixture.openEngine(failures)
           try
@@ -96,18 +99,19 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
     if e == null then Seq.empty
     else e +: (causes(e.getCause) ++ e.getSuppressed.toSeq.flatMap(causes))
 
-  /** Indexes `count` documents `doc-<from>` onwards from 8 threads, flushing once before `doc-<flushAt>` with the
-    * global checkpoint raised to the persisted local checkpoint, and raising the global checkpoint to `checkpointAt`'s
-    * value before its document. The global checkpoint only rises, as a primary's does. Gives the ids acknowledged, and
-    * fails if any thread failed
+  /** Indexes `count` documents `doc-<from>` onwards from `threads` threads, flushing once before `doc-<flushAt>` with
+    * the global checkpoint raised to the persisted local checkpoint, and raising the global checkpoint to
+    * `checkpointAt`'s value before its document. The global checkpoint only rises, as a primary's does. Gives the ids
+    * acknowledged with their translog locations, and fails if any thread failed
     */
   private def indexConcurrently(fixture: EngineFixture, engine: InternalEngine, from: Int, count: Int,
-                                flushAt: Option[Int], checkpointAt: Option[(Int, Long)] = None): Seq[String] =
+                                flushAt: Option[Int], checkpointAt: Option[(Int, Long)] = None,
+                                threads: Int = 8): Seq[(String, Translog.Location)] =
     def raise(gcp: Long): Unit = fixture.globalCheckpoint.accumulateAndGet(gcp, math.max): Unit
     val next = AtomicInteger(from)
-    val acked = new ConcurrentLinkedQueue[String]()
+    val acked = new ConcurrentLinkedQueue[(String, Translog.Location)]()
     val errors = new ConcurrentLinkedQueue[Throwable]()
-    val threads = (0 until 8).map: _ =>
+    val workers = (0 until threads).map: _ =>
       new Thread(() =>
         try
           var n = next.getAndIncrement()
@@ -116,13 +120,13 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
               raise(engine.getPersistedLocalCheckpoint)
               engine.flush(true, true)
             checkpointAt.filter(_._1 == n).foreach((_, gcp) => raise(gcp))
-            fixture.index(engine, s"doc-$n")
-            acked.add(s"doc-$n")
+            val result = fixture.index(engine, s"doc-$n")
+            acked.add((s"doc-$n", result.getTranslogLocation))
             n = next.getAndIncrement()
         catch case e: Throwable => errors.add(e): Unit
       )
-    threads.foreach(_.start())
-    threads.foreach(_.join(120000))
+    workers.foreach(_.start())
+    workers.foreach(_.join(120000))
     errors.asScala.headOption.foreach(e => throw e)
     acked.asScala.toVector
 
@@ -137,45 +141,48 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
   atest("every acknowledged operation survives a crash without a flush"):
     // Each batch lingers 3 s before it commits, longer than the takeover takes once the engine stops renewing its
     // lease (1.5 s): an op acknowledged before it is durable would still be in a lingering batch at the crash, fenced
-    // when that batch commits, and missing on the new engine. No sync follows the indexing; only each ack's own
+    // when that batch commits, and missing on the new engine. No sync follows the indexing; only each ack's own. With
+    // 20 threads each waiting for its ack, 40 documents take about 2 batches (the async test covers a flush)
     val provider = AspenTranslogProvider(LogOptions(linger = 3.seconds))
     withTakeover(Translog.Durability.REQUEST, provider) { (fixture, engine) =>
-      // 180 is below the max seqNo: when the other threads race past it before the flush commits, that commit is
-      // unsafe, the new engine trims back to the initial one and replays everything; otherwise it replays from the
-      // flush's. Every sync covering an op from doc-190 on is enqueued after it, so carries it
-      val acked = indexConcurrently(fixture, engine, 0, 200, flushAt = Some(100), checkpointAt = Some((190, 180L)))
-      (acked, engine.translogManager().getLastSyncedGlobalCheckpoint)
+      // Every sync covering an op from doc-36 on is enqueued after the global checkpoint is raised to 30, so carries it
+      val acked = indexConcurrently(fixture, engine, 0, 40, flushAt = None, checkpointAt = Some((36, 30L)),
+        threads = 20)
+      (acked.map(_._1), engine.translogManager().getLastSyncedGlobalCheckpoint)
     } { (result, old, fixture, engine) =>
       val (acked, lastSynced) = result
-      acked.size shouldBe 200
+      acked.size shouldBe 40
       acked.filterNot(found(engine, _)) shouldBe empty
-      lastSynced shouldBe 180
-      maxSeqNo(engine) shouldBe 199
+      lastSynced shouldBe 30
+      maxSeqNo(engine) shouldBe 39
       engine.getPersistedLocalCheckpoint shouldBe maxSeqNo(engine)
       engine.translogManager().getLastSyncedGlobalCheckpoint shouldBe lastSynced
     }
 
-  atest("async: everything synced before the crash survives"):
+  atest("async: everything synced before the crash survives; of the rest, a prefix of the log may"):
     withTakeover(Translog.Durability.ASYNC) { (fixture, engine) =>
       val synced = indexConcurrently(fixture, engine, 0, 150, flushAt = Some(100))
       fixture.globalCheckpoint.set(140)
       engine.translogManager().syncTranslog()
       val lastSynced = engine.translogManager().getLastSyncedGlobalCheckpoint
-      indexConcurrently(fixture, engine, 150, 50, flushAt = None)
-      (synced, lastSynced)
+      val unsynced = indexConcurrently(fixture, engine, 150, 50, flushAt = None)
+      (synced.map(_._1), unsynced, lastSynced)
     } { (result, old, fixture, engine) =>
-      val (synced, lastSynced) = result
+      val (synced, unsynced, lastSynced) = result
       synced.size shouldBe 150
       lastSynced shouldBe 140
       synced.filterNot(found(engine, _)) shouldBe empty
-      maxSeqNo(engine) should be >= 149L
-      engine.getPersistedLocalCheckpoint shouldBe maxSeqNo(engine)
+      // Unsynced ops may be lost, but only from the first one fenced on: batches commit in log order
+      val survived = unsynced.sortBy(_._2).map((id, _) => found(engine, id))
+      survived.dropWhile(identity).filter(identity) shouldBe empty
+      // Docs 0 to 149 have seqNos 0 to 149, all synced
+      engine.getPersistedLocalCheckpoint should be >= 149L
       engine.translogManager().getLastSyncedGlobalCheckpoint shouldBe lastSynced
     }
 
   atest("the old engine can neither append nor commit after the takeover"):
     withTakeover(Translog.Durability.REQUEST) { (fixture, engine) =>
-      indexConcurrently(fixture, engine, 0, 20, flushAt = None)
+      indexConcurrently(fixture, engine, 0, 20, flushAt = None).map(_._1)
     } { (acked, old, fixture, engine) =>
       val failure = intercept[Exception](old.fixture.index(old.engine, "zombie"))
       val tragic = old.engine.translogManager().getTragicExceptionIfClosed

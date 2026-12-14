@@ -111,9 +111,9 @@ final class OpIndex:
     * highest primary term wins, and of those the later in the log.
     *
     * One pass over the operations from the end of the log back, with the trim markers sorted once: a marker applies to
-    * the operations before its `appliesBefore`, so the markers active at an operation are those passed so far, kept as a
-    * `Coverage`; going backwards, of one sequence number's operations the first seen of the highest term wins. That is
-    * O((ops + markers) log markers), where checking every marker for every operation was O(ops × markers).
+    * the operations before its `appliesBefore`, so the markers active at an operation are those passed so far, kept as
+    * a `Coverage`; going backwards, of one sequence number's operations the first seen of the highest term wins. That
+    * is O((ops + markers) log markers), where checking every marker for every operation was O(ops × markers).
     *
     * Winners are resolved among the retained operations only. A marker covers only operations before it, so it is
     * trimmed only with all of them. But if a sequence number's higher-term copy comes before a stale lower-term copy in

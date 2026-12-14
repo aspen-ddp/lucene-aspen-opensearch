@@ -138,10 +138,10 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
   override def add(operation: Translog.Operation): Translog.Location =
     add(java.util.List.of(operation))(0)
 
-  /** As `Translog.add(List)`: every operation's term is checked before any is added, and the operations are added in one
-    * critical section (the engine's read lock, then `state`, each taken once), so they are contiguous in the log. Each
-    * is processed exactly as a lone `add` would: its own pending record and durable future, in log order. Encoding and
-    * splitting happen before the locks are taken
+  /** As `Translog.add(List)`: every operation's term is checked before any is added, and the operations are added in
+    * one critical section (the engine's read lock, then `state`, each taken once), so they are contiguous in the log.
+    * Each is processed exactly as a lone `add` would: its own pending record and durable future, in log order.
+    * Encoding and splitting happen before the locks are taken
     */
   override def add(operations: java.util.List[Translog.Operation]): Array[Translog.Location] =
     if operations.isEmpty then Array.empty else addAll(operations)
