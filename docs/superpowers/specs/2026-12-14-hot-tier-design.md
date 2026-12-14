@@ -93,7 +93,8 @@ users of the library see no change. Field names are the builder's; the behaviour
    showing the newest commit at once, whether or not it is local: names of the shown commit that are not local are
    read remotely (`AspenIndexInput`, through the block cache and its disk tier), and the commit downloads in the
    background as a download target does today. Today's `open` blocks until the newest commit is local.
-2. **Show first on refresh.** With the same option, `listAll`'s refresh shows a newer commit at once rather than once
+2. **Show first on refresh.** With a second option (separate from 1, as serve-first off opens without waiting yet
+   shows only local commits), `listAll`'s refresh shows a newer commit at once rather than once
    it is local, and starts its download. `AspenNrtReaderManager` in mirror mode likewise shows a winning checkpoint at
    once, rather than once its files are local (it already downloads them with the mirror's `Downloader`). Today both
    show a commit or checkpoint only once it is fully local.
@@ -163,12 +164,17 @@ factory. Tests in OpenSearch's own suites, spotless, javadoc, as for the earlier
   the plugin tolerates a leftover folder or files after a failed delete (OpenSearch retries the shard folder's
   deletion at a later cluster state change).
 - **Warm nodes** are unchanged: remote mode with the node's block cache.
+- **Closed indices** (`IndexMetadata.State.CLOSE`, whose shards stay allocated and open a read-only engine) open in
+  remote mode on hot nodes too, and a leftover mirror of theirs is deleted as on a warm node: a closed index serves no
+  searches, so downloading it whole would only spend disk and Aspen reads.
 - **Serve-first switch.** A node setting, `aspen.mirror.serve_first`, default `true`. When `false`, a new hot copy is
   fully local before it serves: the directory still opens without waiting (the applier thread never waits); a peer
   recovery target (a new replica, or a relocation target) waits for the shown commit to be local (lucene-aspen
   feature 6) before its engine opens, off the applier thread; and replicas show a checkpoint only once it is local
   (today's mirror NRT behaviour). A relocation to a hot node then completes its hand-off only once the target's copy
-  is local. The wait is bounded by `aspen.mirror.wait_timeout` (default 30 minutes); past it, or if the disk floor
+  is local. The wait is bounded by `aspen.mirror.wait_timeout` (default 20 minutes, and never more than one minute
+  under `indices.recovery.recovery_activity_timeout`, 30 minutes by default, past which OpenSearch fails a recovery
+  that shows no activity); past it, or if the disk floor
   holds the download back, the copy serves anyway, reading remotely, with a warning: availability over the
   preference, never a failed recovery. Promotion and a primary's recovery (a restart, a lost primary allocated
   elsewhere) never wait, whatever the setting: waiting there would extend an outage.
@@ -176,10 +182,12 @@ factory. Tests in OpenSearch's own suites, spotless, javadoc, as for the earlier
   `aspen.mirror.serve_first: false` as "a hot copy never serves until it is fully local". It does not mean that, and
   the documentation (`docs/Design.md`, the README and the setting's own description) must say so plainly, with the
   reasons:
-  - *A bounded wait.* A new hot copy waits at most `aspen.mirror.wait_timeout` (30 minutes by default) for its local
-    copy. Without a bound, a shard larger than the node's free space, a download held back by the disk floor, or a
+  - *A bounded wait.* A new hot copy waits at most `aspen.mirror.wait_timeout` (20 minutes by default, capped at one
+    minute under `indices.recovery.recovery_activity_timeout`, as OpenSearch fails a recovery idle that long) for its
+    local copy. Without a bound, a shard larger than the node's free space, a download held back by the disk floor, or a
     slow Aspen system would leave a relocation or a new replica stuck for ever, with nothing to show the operator
-    but a recovery that never ends. 30 minutes covers about 180 GB at 100 MB/s; the setting raises it.
+    but a recovery that never ends. 20 minutes covers about 120 GB at 100 MB/s; the setting raises it, up to the cap
+    (raise `indices.recovery.recovery_activity_timeout` too for more).
   - *Serve, not fail, at the limit.* Past the wait, or while the disk floor holds the download back, the copy serves
     anyway, reading what is not local from Aspen (as every warm copy does), and logs a warning naming the shard and
     how much is still remote. Failing the recovery instead would make OpenSearch retry the allocation up to
@@ -189,7 +197,7 @@ factory. Tests in OpenSearch's own suites, spotless, javadoc, as for the earlier
     are always correct, so serving is the safer failure.
   - *Never on promotion or a primary's recovery.* A promoted replica, a primary recovering after a restart and a lost
     primary allocated on another node never wait, whatever the setting: until they finish the shard takes no writes
-    (promotion) or serves nothing (a red shard), so a wait of up to 30 minutes would turn a failover of seconds into an
+    (promotion) or serves nothing (a red shard), so a wait of up to 20 minutes would turn a failover of seconds into an
     outage. Only new replicas and relocation targets wait, as the existing copy keeps serving meanwhile; only the
     moment the new copy takes over is delayed.
 - **Disk.** The free-space floor follows the cluster's high disk watermark
@@ -256,7 +264,9 @@ tiering API as a later item.
 ## Calls made after the builder check (the user's to confirm)
 
 - Close stops local writes (lucene-aspen feature 7), rather than the plugin only tolerating leftovers.
-- Serve-first off waits at most `aspen.mirror.wait_timeout` (30 minutes), then serves remotely with a warning; it
+- Serve-first off waits at most `aspen.mirror.wait_timeout` (20 minutes, capped under OpenSearch's recovery activity
+  timeout; found while planning: the 30 minutes first proposed equals that timeout's default, so OpenSearch would have
+  failed the recovery first), then serves remotely with a warning; it
   never fails a recovery, and never applies to promotion or a primary's recovery.
 - The disk floor is best effort with JVM-wide reservations for downloads in flight, not a hard guarantee; no floor
   when disk thresholds are disabled.
