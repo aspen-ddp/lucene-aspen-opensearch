@@ -594,6 +594,15 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   `TestAspenSystems.crash` stops its lease renewal and makes it fail writes (so closing the node cannot commit, as a
   dead process would not) and release nothing on close, leaving the fence held. Each restart gets every document back
   (after the crash, unflushed ones from the translog), on the same node, without a reroute.
+- **Test timing under load.** `sbt test` runs every suite at once in one JVM, and each suite's in-memory Aspen system
+  runs on a single thread (the suite's serial execution context), so with the machine loaded every Aspen operation
+  slows: a primary's refresh of 20 documents (Lucene's flush of the segment into Aspen, then the publish) takes about
+  0.3 s alone and has taken 4.5 s in the full run, as it does with a CPU burner beside a suite run alone. The scheduled
+  refresh itself still starts within the refresh interval, and replicas still show it within about a second of the
+  primary. Tests therefore bound only what the design promises: replicas within two refresh intervals of the
+  primary's refresh, measured from it, while the primary's own refresh gets a wide limit
+  (`AspenOpenSearchSuite.PrimaryRefreshLimit`); a successful `obtainLock` within `lockWait` plus one attempt
+  (`obtainLockLimit`); and leases no shorter than 3 s, as renewals have stalled for 1.5 s.
 - **Runtime permissions (implemented).** OpenSearch 3.x runs on JDK 21 or later and no longer uses Java's security
   manager (deprecated for removal, and gone from JDK 24); in its place the distribution starts with OpenSearch's Java
   agent (`-javaagent:agent/opensearch-agent.jar` in `jvm.options`,

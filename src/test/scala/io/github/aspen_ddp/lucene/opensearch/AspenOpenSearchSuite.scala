@@ -10,6 +10,7 @@ import org.opensearch.plugins.Plugin
 
 import java.nio.file.Files
 import scala.concurrent.{ExecutionContext, Future, blocking}
+import scala.concurrent.duration.*
 
 /** Base of the suites that run against an in-memory Aspen system. The pool stores objects with a RandomAccessReedSolomon
   * IDA, as lucene-aspen requires (append and range reads).
@@ -36,6 +37,20 @@ abstract class AspenOpenSearchSuite extends IntegrationTestSuite:
     * real node's (`TestAspenPlugin` names each node's leases after its id)
     */
   def clusterOptions: DirectoryOptions = AspenNode.directoryOptions("test-cluster")
+
+  /** How long a primary's own scheduled refresh may take to make a write searchable on it, from the write's
+    * acknowledgement: up to one refresh interval for the refresh to be scheduled, then Lucene's flush of the new
+    * segment into Aspen. Nothing promises a bound on the flush. Each suite's in-memory Aspen system runs on one thread
+    * (the suite's serial execution context), so with every suite running at once the flush of 20 documents, about
+    * 0.3 s alone, has taken 4.5 s; a CPU burner alone does the same to a suite run on its own
+    */
+  val PrimaryRefreshLimit: FiniteDuration = 30.seconds
+
+  /** The longest a successful `obtainLock` under `options` may take: it retries until `lockWait` has passed, and its
+    * last attempt, an Aspen transaction like the others, may complete after that. Under the whole test run's load an
+    * attempt has taken over 0.2 s past the deadline
+    */
+  def obtainLockLimit(options: DirectoryOptions): FiniteDuration = options.lockWait + 2.seconds
 
   /** Runs `body` on a `TestCluster` of `nodes` nodes over this test's in-memory Aspen system (shard indexes on the test
     * pool, with `chunkSize` chunks), in a scratch directory; then closes the cluster and deletes the directory. All of

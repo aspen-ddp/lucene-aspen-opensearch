@@ -23,7 +23,11 @@ import scala.util.Try
   * and recovers from the Aspen translog
   */
 class AspenEngineCrashSuite extends AspenOpenSearchSuite:
-  private val fast = DirectoryOptions(leaseRenewInterval = 100.millis, leaseExpiry = 1500.millis,
+  /** Short leases. Not shorter than 3 s: a directory whose renewals all fail for `leaseExpiry` has lost its lease and
+    * fails its writer, and with every suite running at once this suite's in-memory Aspen system has stalled renewals
+    * for 1.5 s
+    */
+  private val fast = DirectoryOptions(leaseRenewInterval = 100.millis, leaseExpiry = 3.seconds,
     reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, holder = "engine-crash")
 
   private def open(index: AspenIndex): AspenDirectory = AspenDirectory.open(index, fast)(using executionContext)
@@ -139,11 +143,11 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
   private def maxSeqNo(engine: InternalEngine): Long = engine.getSeqNoStats(-1).getMaxSeqNo
 
   atest("every acknowledged operation survives a crash without a flush"):
-    // Each batch lingers 3 s before it commits, longer than the takeover takes once the engine stops renewing its
-    // lease (1.5 s): an op acknowledged before it is durable would still be in a lingering batch at the crash, fenced
+    // Each batch lingers 5 s before it commits, longer than the takeover takes once the engine stops renewing its
+    // lease (3 s): an op acknowledged before it is durable would still be in a lingering batch at the crash, fenced
     // when that batch commits, and missing on the new engine. No sync follows the indexing; only each ack's own. With
     // 20 threads each waiting for its ack, 40 documents take about 2 batches (the async test covers a flush)
-    val provider = AspenTranslogProvider(LogOptions(linger = 3.seconds))
+    val provider = AspenTranslogProvider(LogOptions(linger = 5.seconds))
     withTakeover(Translog.Durability.REQUEST, provider) { (fixture, engine) =>
       // Every sync covering an op from doc-36 on is enqueued after the global checkpoint is raised to 30, so carries it
       val acked = indexConcurrently(fixture, engine, 0, 40, flushAt = None, checkpointAt = Some((36, 30L)),
@@ -174,7 +178,7 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
       synced.filterNot(found(engine, _)) shouldBe empty
       // Unsynced ops may be lost, but only from the first one fenced on: batches commit in log order. This is the
       // honest property, but probably never exercised by an actual loss: with linger 0 every batch commits long before
-      // the 1.5 s lease runs out, so all of them survive. It is not coverage of lost writes
+      // the 3 s lease runs out, so all of them survive. It is not coverage of lost writes
       val survived = unsynced.sortBy(_._2).map((id, _) => found(engine, id))
       survived.dropWhile(identity).filter(identity) shouldBe empty
       // Docs 0 to 149 have seqNos 0 to 149, all synced

@@ -157,7 +157,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
       workers.foreach(_.join(60000))
 
   /** Crashes the primary's node `primary` and waits until a surviving copy is the started primary and acknowledges a
-    * write (a probe through `via`), checking that the new primary waited for `write.lock` within its `lockWait`, and
+    * write (a probe through `via`), checking that the new primary waited for `write.lock` within its `lockWait` (`obtainLockLimit`), and
     * that the probe was acknowledged within `PromotionLimit`. Gives the new primary's node and the time from the crash
     * to the probe's acknowledgement
     */
@@ -182,7 +182,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
     // within its lockWait, as it waited for the lease rather than failing; then, at once, through its IndexWriter
     withClue("the new primary's write.lock waits: "):
       waits should have size 2
-      waits.head should be <= promotionOptions.lockWait
+      waits.head should be <= obtainLockLimit(promotionOptions)
       waits(1) should be < 1.second
     took should be <= PromotionLimit
     (promoted, took)
@@ -239,7 +239,7 @@ class AspenPromotionSuite extends AspenOpenSearchSuite:
         remaining.head should not be promoted
         // Every acknowledged write and the probe, once the new primary's scheduled refresh has run; maybe more (a
         // failed request may have been indexed)
-        eventually(5.seconds, "the new primary's count"):
+        eventually(PrimaryRefreshLimit, "the new primary's count"):
           count(cluster, "_primary", manager) >= acked.size + 1
         val onPrimary = count(cluster, "_primary", manager)
         eventually(10.seconds, "the remaining replica's count"):

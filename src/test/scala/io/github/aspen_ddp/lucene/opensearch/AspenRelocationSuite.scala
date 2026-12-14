@@ -288,7 +288,7 @@ class AspenRelocationSuite extends AspenOpenSearchSuite:
       info(s"the source's write.lock waits from the move on: ${sourceWaits.map(_.toMillis).mkString("[", ", ", "]")} ms")
       sourceWaits should have size 2
       sourceWaits.head should be >= 1.second
-      sourceWaits.head should be <= relocationOptions.lockWait
+      sourceWaits.head should be <= obtainLockLimit(relocationOptions)
       sourceWaits(1) should be < 1.second
       // Writes in flight when the hand-off was cut short may fail; every acknowledged one is kept
       checkWrites(cluster, writers, allowFailures = true)

@@ -117,14 +117,18 @@ class AspenReplicaClusterSuite extends AspenOpenSearchSuite:
       for round <- 0 until rounds do
         val expected = (round + 1) * perRound
         indexDocs(cluster, "seen", round * perRound, expected)
-        // The scheduled refresh of the primary makes them searchable there, and publishes them
-        eventually(5.seconds, s"round $round on the primary"):
+        val indexed = System.nanoTime()
+        // The scheduled refresh of the primary makes them searchable there, and publishes them. How long that takes is
+        // the primary's own refresh (PrimaryRefreshLimit); what replicas promise is measured from it
+        eventually(PrimaryRefreshLimit, s"round $round on the primary"):
           count(cluster, "seen", "_primary") == expected
         val refreshed = System.nanoTime()
+        // Within a refresh interval of the primary's refresh, plus the publish and the reader's open
         for node <- replicaOn do
-          eventually(2.seconds, s"round $round on the replica on ${cluster.nodeName(node)}"):
+          eventually(RefreshInterval * 2, s"round $round on the replica on ${cluster.nodeName(node)}"):
             countOn(cluster, "seen", node) == expected
-        info(s"round $round: replicas converged ${(System.nanoTime() - refreshed) / 1000000} ms after the primary")
+        info(s"round $round: the primary showed it ${(refreshed - indexed) / 1000000} ms after the write, the " +
+          s"replicas ${(System.nanoTime() - refreshed) / 1000000} ms after the primary")
         count(cluster, "seen", "_replica") shouldBe expected
         Thread.sleep(2000 - (System.nanoTime() - refreshed) / 1000000 max 0)
       assertNoLocalShardData(cluster, "seen")
