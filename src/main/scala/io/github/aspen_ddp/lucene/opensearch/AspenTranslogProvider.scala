@@ -34,8 +34,8 @@ final class AspenTranslogProvider(logOptions: LogOptions = LogOptions(), readWin
 
   /** Under `write.lock`, which no engine holds at any call site: opens the log under the new history id (starting a new
     * history if it holds another), appends a global-checkpoint record and trims everything before it, so a history
-    * whose id was given and is already stored also starts empty. A crashed writer's live lease on the lock fails
-    * `LockObtainFailedException` at once
+    * whose id was given and is already stored also starts empty. A crashed writer's live lease on the lock is waited
+    * out for up to the directory's `lockWait`, then fails `LockObtainFailedException`
     */
   override def createNewHistory(shard: ShardTranslogContext, initialGlobalCheckpoint: Long, primaryTerm: Long,
                                 translogUUID: String): String =
