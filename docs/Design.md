@@ -242,14 +242,15 @@ last commit's position and switches engines. Needs a spec first. See `Todo.txt` 
 - **Packaging.** The plugin zip carries lucene-aspen, Aspen and their dependencies, but not OpenSearch's or Lucene's
   jars (lucene-aspen's Lucene dependency is excluded). OpenSearch refuses a plugin whose jars duplicate classes in its
   `lib/`. Decided by running the load check (below) against the fork's distribution:
-  - Shaded, under `io.github.aspen_ddp.lucene.opensearch.shaded`: `com.google.protobuf`, `reactor` and
-    `org.reactivestreams`, which clash with protobuf-java, reactor-core and reactive-streams in OpenSearch's `lib/`.
+  - Shaded, under `io.github.aspen_ddp.lucene.opensearch.shaded`: the packages listed in `build.sbt`'s
+    `shadedPackages`, each beside the jar in OpenSearch's `lib/` it clashes with. That list is the only one.
   - zstd-jni is left out of the zip and taken from OpenSearch's `lib/`: its JNI methods are bound by class name, so it
     cannot be shaded.
   - Netty is bundled unshaded: OpenSearch keeps Netty in its `modules/`, not `lib/`, so it does not clash.
-  The list is in `build.sbt`. `scripts/check-plugin-loads.sh <opensearch-checkout>` installs the zip into a copy of the
-  local distribution, starts a node and checks for jar hell, OpenSearch's `loaded plugin` line and the plugin's
-  `LinkageCheck` line (which loads classes of each bundled library at start). Rerun it after any dependency bump.
+  `scripts/check-plugin-loads.sh <opensearch-checkout>` installs the zip into a copy of the local distribution, starts
+  a node on ports 19200 and 19300 (it fails at once if either is in use) and checks for jar hell, OpenSearch's
+  `loaded plugin` line and the plugin's `LinkageCheck` line (which loads classes of each bundled library at start).
+  Rerun it after any dependency bump.
 - **Classloaders.** A plugin's classes are in their own classloader, so nothing package-private in OpenSearch can be
   implemented or called from here. What the plugin needs is made public in the fork, as extension points, rather than
   reached by reflection.

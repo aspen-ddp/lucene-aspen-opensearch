@@ -10,7 +10,9 @@ if [ $# -ne 1 ]; then
 fi
 here="$(cd "$(dirname "$0")/.." && pwd)"
 os="$(cd "$1" && pwd)"
-version="$(sed -n 's/^ *version *:= *"\(.*\)",$/\1/p' "$here/build.sbt" | head -1)"
+# The first `version := "..."` in build.sbt, whatever follows it on the line
+version="$(sed -n 's/^[[:space:]]*version[[:space:]]*:=[[:space:]]*"\([^"]*\)".*/\1/p' "$here/build.sbt" | head -1)"
+[ -n "$version" ] || { echo "no version := \"...\" found in $here/build.sbt" >&2; exit 2; }
 zip="$here/target/lucene-aspen-opensearch-$version.zip"
 [ -f "$zip" ] || { echo "no $zip: run sbt pluginZip first" >&2; exit 2; }
 dist="$(ls -d "$os"/distribution/archives/linux-tar/build/install/opensearch-* 2>/dev/null | head -1 || true)"
@@ -30,15 +32,28 @@ cp -r "$dist" "$scratch/os"
 home="$scratch/os"
 "$home/bin/opensearch-plugin" install --batch "file://$zip"
 
+# Fixed ports, checked free first: a node already on them (another run's, or anything else) would answer the health
+# check below, or make this node fail to bind
 port=19200
-"$home/bin/opensearch" -Ediscovery.type=single-node -Ehttp.port=$port -Etransport.port=19300 \
+transport=19300
+for p in "$port" "$transport"; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+    echo "FAIL: port $p is already in use: stop what listens on it and rerun" >&2
+    exit 1
+  fi
+done
+"$home/bin/opensearch" -Ediscovery.type=single-node -Ehttp.port=$port -Etransport.port=$transport \
   -Ecluster.name=check-plugin-loads -Enode.name=check-node > "$scratch/stdout.log" 2>&1 &
 pid=$!
 
 ok=0
 for _ in $(seq 1 120); do
   if ! kill -0 "$pid" 2>/dev/null; then break; fi
-  if curl -s "localhost:$port/_cluster/health" | grep -q "\"cluster_name\":\"check-plugin-loads\""; then ok=1; break; fi
+  # The ports were free and this node, while alive, holds them; the cluster name is a second check that it answers
+  if curl -s --max-time 5 "127.0.0.1:$port/_cluster/health" | grep -q "\"cluster_name\":\"check-plugin-loads\""; then
+    ok=1
+    break
+  fi
   sleep 1
 done
 

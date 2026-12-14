@@ -73,9 +73,13 @@ lazy val root = (project in file(".")).
 
 lazy val pluginZip = taskKey[File]("Builds the OpenSearch plugin zip")
 
-// Packages to shade, found by scripts/check-plugin-loads.sh. Each clashes with a jar in OpenSearch's lib/:
-// protobuf-java (3.25.8), reactor-core, reactive-streams. Netty does not (OpenSearch keeps it in modules/)
-lazy val shadedPackages: Seq[String] = Seq("com.google.protobuf", "reactor", "org.reactivestreams")
+// Packages to shade, found by scripts/check-plugin-loads.sh: the one list of them (docs/Design.md points here). Each
+// clashes with the jar of OpenSearch's lib/ named beside it. Netty does not (OpenSearch keeps it in modules/)
+lazy val shadedPackages: Seq[String] = Seq(
+  "com.google.protobuf", // protobuf-java
+  "reactor",             // reactor-core
+  "org.reactivestreams", // reactive-streams
+)
 
 // JVM options that keep test output clean: Lucene's Vector API, and the JDK's warnings about zstd-jni's native library
 // and Scala's use of sun.misc.Unsafe (both from Aspen's dependencies). --sun-misc-unsafe-memory-access needs JDK 23+
