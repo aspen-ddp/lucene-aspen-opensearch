@@ -420,8 +420,7 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
 
   atest("serve-first off never delays a promotion"):
     // A replica that served at its 1 s limit, its downloads still held, is promoted when its primary's node crashes.
-    // (A replica that is local when the primary flushes a commit whose download is then held is not promoted: with
-    // serve-first off its writer opens the older commit it shows. See Task 12's report)
+    // (A replica that is local when the primary flushes a commit whose download is then held: the next test)
     withTiers(hot = serveFirstOff(1.second)): cluster =>
       // The primary on a hot node that is not the cluster manager, so the cluster keeps one through the crash
       val primary = Hot.find(_ != cluster.clusterManager).get
@@ -464,3 +463,60 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
         directory(cluster, replica, "promoted").waitUntilLocal(200.millis) shouldBe false
         cluster.client(manager).admin().indices().prepareRefresh("promoted").get()
         count(cluster, "promoted") shouldBe Docs + 1
+
+  atest("serve-first off: a local replica promoted while the newest commit is held keeps every acknowledged write"):
+    // The replica is local and started; then the primary flushes a new commit whose download to the replica is held,
+    // and the primary's node crashes. The promoted engine must start from that newest commit, not the older one the
+    // replica's mirror shows: its writer opens the newest, and its sequence numbers must agree (lucene-aspen shows the
+    // newest commit once the write lock is taken)
+    withTiers(hot = serveFirstOff()): cluster =>
+      // The primary on a hot node that is not the cluster manager, so the cluster keeps one through the crash
+      val primary = Hot.find(_ != cluster.clusterManager).get
+      val replica = Hot.find(_ != primary).get
+      cluster.client().admin().indices().prepareCreate("promoted").setSettings(Settings.builder()
+        .put(aspenIndex("hot")).put("index.routing.allocation.require._name", cluster.nodeName(primary))).get()
+      cluster.waitForGreen("promoted")
+
+      def write(from: Int, until: Int): Unit =
+        val bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.WAIT_UNTIL)
+        for i <- from until until do
+          bulk.add(new IndexRequest("promoted").id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+        val response = bulk.get()
+        withClue(response.buildFailureMessage()):
+          response.hasFailures shouldBe false
+        cluster.client().admin().indices().prepareFlush("promoted").setForce(true).setWaitIfOngoing(true).get()
+
+      write(0, Docs)
+      directory(cluster, primary, "promoted").waitUntilLocal(60.seconds) shouldBe true
+      cluster.client().admin().indices().prepareUpdateSettings("promoted").setSettings(Settings.builder()
+        .putNull("index.routing.allocation.require._name").put("index.number_of_replicas", 1)).get()
+      cluster.waitForGreen("promoted", 30.seconds)
+      directory(cluster, replica, "promoted").waitUntilLocal(60.seconds) shouldBe true
+      val before = fileIds(cluster, primary, "promoted")
+      holdingDownloads(id => !before.contains(id)): hold =>
+        write(Docs, Docs + 50)
+        eventually(30.seconds, "a download of the new commit reaching the hold")(hold.held.get > 0)
+        cluster.crashNode(primary)
+        val manager = cluster.clusterManager
+        // The promoted primary takes writes. Each attempt is bounded: a promotion that hangs fails the test
+        val deadline = 30.seconds.fromNow
+        var written = false
+        while !written do
+          written =
+            try
+              cluster.client(manager).prepareIndex("promoted").setId("after").setSource(Map[String, Any]("n" -> -1)
+                .asJava).setTimeout(TimeValue.timeValueSeconds(5)).execute()
+                .actionGet(10, java.util.concurrent.TimeUnit.SECONDS)
+              true
+            catch
+              case e: Exception if deadline.hasTimeLeft() =>
+                Thread.sleep(100)
+                false
+        cluster.nodeOf("promoted", 0) shouldBe replica
+        cluster.client(manager).admin().indices().prepareRefresh("promoted").get()
+        // Every acknowledged document is searchable
+        val hits = cluster.client(manager).prepareSearch("promoted").setSize(2 * Docs).setTrackTotalHits(true).get()
+          .getHits
+        val expected = (0 until Docs + 50).map(_.toString).toSet + "after"
+        hits.getHits.map(_.getId).toSet shouldBe expected
+        hits.getTotalHits.value() shouldBe expected.size
