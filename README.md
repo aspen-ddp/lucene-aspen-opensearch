@@ -2,9 +2,10 @@
 
 An OpenSearch plugin that stores each shard's Lucene index and translog in [Aspen](https://github.com/aspen-ddp/aspen),
 a distributed transactional object store, through the [lucene-aspen](../lucene-aspen) library. Each shard's data
-exists once, in Aspen. Every copy of the shard (the primary, its replicas, a relocation target) opens that one index
-in place. Nodes keep no translog files and nothing a shard needs on local disk (hot nodes keep a local copy of their
-shards' Lucene files, as a cache), and acknowledged writes survive the loss of every OpenSearch node.
+exists once, in Aspen, which erasure codes or replicates it across its own disks, hosts and sites. OpenSearch nodes
+are the compute that indexes and searches it: every copy of a shard (the primary, its replicas, a relocation target)
+opens that one index in place. A node's local disk holds, at most, a cache. Acknowledged writes survive the loss of
+every OpenSearch node.
 
 **Status:** implemented and tested on an in-process cluster over an in-memory Aspen system, and run against a real
 Aspen system:
@@ -16,59 +17,186 @@ Aspen system:
 - node-level caches and warming;
 - hot and warm tiers.
 
-It runs on a fork of OpenSearch whose changes are written as general extension points, meant to be proposed upstream.
+It runs on a [fork of OpenSearch](https://github.com/aspen-ddp/OpenSearch/tree/lucene-on-aspen) whose
+changes are written as general extension points, meant to be proposed upstream.
 [The design document](docs/Design.md) describes what is built, its settings, operational requirements and known
-limitations. [Todo.txt](Todo.txt) lists the remaining work.
+limitations. Below, anything not built yet says so.
 
 ## Why this exists
 
-In stock OpenSearch a shard's data lives on the local disks of the nodes that serve it. Durability comes from
-replicas: each is a full copy on another node, kept in step by re-indexing every operation (document replication)
-or by copying every refresh's new segment files (segment replication). So most of what a cluster does besides
-indexing and searching is moving bytes between nodes:
+### How OpenSearch deployments are protected today
+
+In stock OpenSearch a shard's data lives on the local disks of the nodes that serve it. A production deployment
+builds its protection against data loss, and its scale and availability, out of full copies on those disks:
+
+- **Replicas, for durability and availability.** Each replica is a full copy of its shard on another node, kept in
+  step by re-indexing every operation (document replication) or by copying each refresh's new segment files (segment
+  replication). One or two replicas are usual in production: two or three full copies of everything.
+- **Allocation awareness, for zones and racks.** To survive the loss of an availability zone, copies are spread by
+  `cluster.routing.allocation.awareness.attributes`, which takes a full copy per zone: across three zones, two
+  replicas.
+- **RAID, or not, under the copies.** A node's disks are either striped (RAID 0, or several data paths) for speed,
+  so one failed drive loses the node's shards and every one of them is rebuilt by copying from other nodes, or mirrored
+  (RAID 1 or 10), which doubles the raw capacity again: two replicas on RAID 10 store each byte six times.
+- **A quorum of cluster managers.** Three dedicated cluster-manager nodes, usually one per zone, so the cluster state
+  survives a failure without splitting.
+- **Headroom on every disk.** Disk-based allocation stops placing shards on a node at the low watermark (85% by
+  default) and moves shards off it at the high watermark (90%). At the flood stage (95%) it blocks writes to every
+  index with a shard on the node, until the block is cleared. A full disk is an outage, so every node keeps room for
+  the shards it may have to take in.
+- **Snapshots, for everything else.** Replicas share every mistake, so backups go to a snapshot repository, usually
+  an object store.
+
+So most of what a cluster does besides indexing and searching is moving bytes between nodes:
 - a lost replica is rebuilt by copying the whole shard;
 - a relocation copies the whole shard to its target;
 - draining a node or rebalancing copies every shard it moves;
 - adding search capacity means adding full copies.
 
-Remote-backed storage makes the remote store the source of truth, but each node still keeps local copies of the
-segments it serves, and replicas still copy them.
+Each node's hardware is sized, and protected, for the copies it holds.
 
-lucene-aspen takes another approach. Lucene files are immutable once written, so a `Directory` needs only appends,
-byte-range reads and atomic metadata changes. Aspen provides all three, transactionally and redundantly, across its
-own hosts. An `AspenDirectory` is a Lucene directory in Aspen with these properties:
+Remote-backed storage (segment replication over a remote segment and translog store, usually S3) makes the object
+store the source of truth, so acknowledged writes survive the loss of every node. But it is chosen when the cluster is
+bootstrapped, each node still keeps local copies of the segments it serves, and replicas still copy them. And object
+stores take whole objects: a segment file is uploaded once it is complete, and the translog as a series of files.
+
+### What Aspen changes
+
+[Aspen](https://github.com/aspen-ddp/aspen) is a distributed transactional object store. Its storage pools replicate
+or erasure-code their objects across Aspen's own hosts, and the data stores that hold a pool's objects migrate between
+drives, machines and data centers while the system runs. lucene-aspen builds a Lucene `Directory` on it, an
+`AspenDirectory`, with these properties:
 - **one fenced writer, on any host.** A writer that lost `write.lock` can change nothing;
 - **any number of readers on any hosts.** They see each commit, or each refresh of the writer through near-real-time
   checkpoints, without the writer committing;
 - **a durable, fenced operation log, `AspenLog`.** The next writer replays it after a crash.
 
-That is enough to make an OpenSearch shard a *serving role* rather than a pile of local files. Every node can open
-any shard's index, so recovering, promoting, relocating or adding a copy is a matter of opening it, not copying it.
-Compute and storage scale separately: OpenSearch nodes for indexing and search, Aspen hosts and pools for capacity
-and durability.
+That is enough to make an OpenSearch shard a *serving role* rather than a pile of local files. Durability, redundancy
+and placement become properties of the storage layer, set once for its pools, instead of something each OpenSearch
+node provides with its own disks and copies of the data. Recovering, promoting, relocating or adding a copy of a shard
+is a matter of opening it, not copying it. Compute and storage scale separately: OpenSearch nodes for indexing and
+search, Aspen hosts and pools for capacity and durability.
 
 ## What it offers an OpenSearch deployment
 
+### Less disk for the same failure tolerance
+
+Each Aspen pool either replicates its objects or erasure codes them (Reed-Solomon): an object is cut into `k` data
+slices plus parity slices, `width` in all, and any `k` of them restore it. Durability no longer comes from full copies,
+so the raw capacity needed to tolerate the same failures falls sharply. For 1 TB of index:
+
+| Layout | Raw capacity | Survives the loss of |
+|---|---|---|
+| Stock, two replicas, striped disks | 3 TB, plus watermark headroom on every node | any 2 nodes |
+| Stock, two replicas, RAID 10 | 6 TB, plus headroom | any 2 nodes, and one drive per mirror |
+| Aspen pool, erasure coded, width 6, `k` 4 | 1.5 TB | any 2 of its 6 stores |
+| Aspen pool, erasure coded, width 16, `k` 10 | 1.6 TB | any 6 of its 16 stores |
+
+(The Aspen rows count an object written to all of its stores; Aspen's [IDA guide](../aspen/docs/IDA.md) explains how
+write thresholds trade write availability against the margin of a freshly written object, which Aspen repairs on its
+own.) Replicas add none of this cost: they add search capacity and a standby, and on warm nodes take no disk at all.
+Hot nodes add a local cache of their shards, by choice (below).
+
+**Erasure coding with random access.** Erasure-coded storage is usually write-once: an object is encoded whole, so it
+cannot be appended to or partly rewritten, which is why object stores take segment files whole and a translog as a
+series of files. Aspen's `RandomAccessReedSolomon` pools lay each object across its slices in small rows, so an
+erasure-coded object can be appended to, read by byte range and partly overwritten, each store receiving only the
+bytes of its slice that change. lucene-aspen relies on it (its content pool must be `RandomAccessReedSolomon` or
+replicated): Lucene files are appended to Aspen as they are written, a search reads only the blocks it needs, and each
+translog sync is a small append to an erasure-coded log. Metadata and content can live in different pools, so a
+shard's small, hot metadata can be replicated while its bulk content is erasure coded.
+
+### No RAID on OpenSearch nodes
+
+Redundancy is Aspen's, so an OpenSearch node needs no RAID, and no copies of its own:
+- **A warm node holds nothing a shard needs.** Its disk holds each shard's small `_state` and, optionally, a bounded
+  block cache. A failed drive costs the node its serving role and its cache, never data: OpenSearch removes a node
+  whose data path fails, and every shard it served is opened again on other nodes at once, without copying (a lost
+  primary too, where stock OpenSearch with no replica would wait for the node).
+- **A hot node's local copy is a cache.** It is never read by recovery and never needed. After a drive failure the
+  node can be restarted as a warm node (`aspen.node.tier: warm`) on whatever disk it has left, serving its shards
+  remotely through the block cache until the drive is replaced; restarted as hot, it downloads its shards' local
+  copies again in the background, serving all along. (Switching a running hot node to remote reads on a local disk
+  error, without a restart, is not built.)
+- **Aspen's own drives need no RAID either.** Aspen spreads each pool's slices across drives and hosts, and rebuilds
+  a lost store elsewhere while the system runs.
+
+### Full local copies are an option, not a requirement
+
+In stock OpenSearch every copy of a shard is a full local copy, even under remote-backed storage. Here a local copy is
+a performance choice, made per node:
+
+| Mode | How | Local disk per shard | Reads |
+|---|---|---|---|
+| Remote only | A warm node (the default) with no disk cache | none | from Aspen, through an off-heap block cache in memory (`aspen.cache.memory_size`) |
+| Remote plus a cache | A warm node with a disk tier (`aspen.cache.disk_size`) | a bounded share of the node's cache | the working set from local disk, the rest from Aspen; the cache survives restarts |
+| Remote, then local | A hot node (`aspen.node.tier: hot`) | the shard's full size | serves at once, reading from Aspen what is not yet local while a full copy downloads, then from local files as they arrive |
+| Local first | A hot node with `aspen.mirror.serve_first: false` | the shard's full size | a new replica or relocation target waits for its local copy, within limits, before it serves |
+
+Every mode reads the same index, so indices move between modes by OpenSearch's own allocation filters (or ISM's
+`allocation` action), as copy-free relocations. New segments are warmed into the cache before searches see them.
+
+### Running out of local disk degrades performance; it does not fail
+
+Aspen shards never fill a node's disk. A warm node's shards take no local disk beyond its bounded cache, and are not
+charged against the disk watermarks. A hot node's copies stop downloading at the cluster's high disk watermark, and
+the files they could not download are read from Aspen: searches get slower, but nothing fails, and replicas keep
+showing new writes. Once space frees up, the copies become local on their own. A node past its low watermark still
+takes no new shards, and if something else fills the disk, OpenSearch's flood-stage block still applies to the node's
+indices.
+
+### One writer per shard, enforced by the storage
+
+Stock OpenSearch prevents a split cluster by cluster-manager quorums, and fences a stale primary through its
+replicas, which reject operations from an old primary term. Data safety still rests on every in-sync copy agreeing,
+and on resynchronising copies after a failover.
+
+Here there is one copy and the storage fences it. A shard's `write.lock` token is its primary term: a copy that
+becomes primary takes the lock at once if its term is higher, and from then on the old primary cannot commit, publish
+a refresh or append to the translog. It fails at its next write, however long it was partitioned or paused. Two
+writers can never both change a shard, and there are no diverging copies to reconcile after a failover. A cluster
+manager quorum is still needed for OpenSearch's cluster state, and an isolated node may serve stale searches until it
+learns it lost its shards, as in stock OpenSearch; but a split never forks the data.
+
+### Durability, failover and moves without copying
+
 - **Durability without replicas.** With `index.translog.durability: request` (the default), each acknowledged write
-  is a fenced append to the shard's `AspenLog`. The data is as durable as the Aspen pools it is stored in, which are
-  replicated or erasure coded. Losing every OpenSearch node loses no acknowledged write.
+  is a fenced append to the shard's `AspenLog`, as durable as the Aspen pools it is stored in. Losing every
+  OpenSearch node loses no acknowledged write.
 - **Replicas are for search capacity and failover.** A replica opens the primary's index read-only and serves
   searches from it. It holds no data, receives no operations and copies no files. Replicas are off the write path: a
   write is acknowledged by the primary alone, so a slow replica never slows writes.
 - **Failover in seconds, with no data copied.** A promoted replica takes `write.lock` on the index it already has
-  open and replays the shared translog since the last flush. It does not wait for the failed primary's lease. A
-  shard with no replica gets a new primary on any other node at once, where stock OpenSearch would wait for the lost
-  node to return.
+  open and replays the shared translog since the last flush. A shard with no replica gets a new primary on any other
+  node at once, where stock OpenSearch would wait for the lost node to return.
 - **Moves without copying.** A relocation hands the writer role from source to target. Writes pause briefly at the
   hand-off and are retried, not failed. Rebalancing and draining a node with an exclude filter move no data: Aspen
   places the data itself.
-- **No local disk for shard data, on warm nodes.** Aspen shards on warm nodes (the default) are not charged against
-  disk watermarks. A warm node's disk holds only each shard's small `_state` and, optionally, a bounded block cache.
-- **Hot and warm tiers.** A hot node keeps a full local copy of each Aspen shard it hosts, read like local disk, while
-  Aspen stays the source of truth. Indices move between tiers with OpenSearch's own allocation filters (or ISM's
-  `allocation` action), as copy-free relocations; the hot copy downloads in the background while it serves.
 - **Snapshots work as before.** OpenSearch's own snapshot code reads a shard's commits from Aspen, and a restore
   writes new Aspen indices.
+
+### Data placed by geography
+
+Aspen places each pool's data stores on hosts, racks and sites of the operator's choosing, and moves them while the
+system runs. An erasure-coded pool whose stores span three availability zones keeps every shard readable through the
+loss of a zone at about 1.5 times the data's size (width 9, `k` 6, three stores per zone), where allocation awareness
+needs a full copy per zone. Any OpenSearch node in any zone can open any shard, so losing a zone loses serving
+capacity, not data. The cost is latency: reads and writes reach stores in other zones.
+
+Not built yet: lucene-aspen could place an erasure-coded copy of each index in each zone, so that searches read from
+their own zone, fast and without cross-zone traffic, while writes stay fenced to one writer.
+
+### Flexible hardware
+
+- **Grow without re-architecting.** Start with one OpenSearch node and one Aspen host on a single machine, spread to
+  a rack, then across sites. Aspen migrates a pool's stores to new drives, hosts and data centers while it runs, and
+  OpenSearch nodes join and leave without copying shards.
+- **Scale each side on its own.** Add OpenSearch nodes for indexing and query load, Aspen hosts and drives for
+  capacity and durability. Pools can sit on different media: fast metadata, bulk content on dense disks.
+- **No separate storage cluster required.** An Aspen host is an ordinary process serving the drives given to it.
+  OpenSearch nodes can run Aspen hosts on their own drives, so a cluster can be its own storage, with no external
+  system. Place each pool's stores so that losing one machine (both its OpenSearch node and its Aspen host) loses no
+  more of a pool than it tolerates.
 
 ### Modes
 
