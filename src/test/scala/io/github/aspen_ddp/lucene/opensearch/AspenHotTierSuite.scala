@@ -566,10 +566,13 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
       shows(Docs + 100)
       eventually(30.seconds, "the floor holding the replica's downloads")(replicaDir.localMirror.get.heldByFloor)
       replicaDir.waitUntilLocal(200.millis) shouldBe false
-      // Once the floor is lifted the copy becomes local: a listing of the directory retries the held download after
-      // its back-off (with no new write, nothing else here lists the replica's directory)
+      // Once the floor is lifted the copy becomes local on its own: the mirror retries the held download after its
+      // back-off. Nothing here lists, refreshes or waits on the replica's directory meanwhile (with no new write,
+      // nothing else does either), so only the mirror's own retry can make it local
       cluster.client().admin().cluster().prepareUpdateSettings().setPersistentSettings(thresholds(false)).get()
-      eventually(90.seconds, "the replica's copy becoming local"):
-        replicaDir.listAll()
-        replicaDir.waitUntilLocal(1.second)
+      val mirror = replicaDir.localMirror.get
+      eventually(90.seconds, "the replica's copy becoming local on its own"):
+        mirror.shown.exists(_.files.values.forall(mirror.store.isLocal))
+      mirror.heldByFloor shouldBe false
+      replicaDir.waitUntilLocal(1.second) shouldBe true
       countOnReplica shouldBe Docs + 100

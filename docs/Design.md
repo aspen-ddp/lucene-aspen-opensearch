@@ -1077,7 +1077,9 @@ problem is behind it. Specified in `docs/superpowers/specs/2026-12-14-hot-tier-d
     readers already open move to local files file by file, without reopening.
   - `minFreeBytes`, a free-space floor read at each check: no download, nor a write-through's local copy, starts while
     the mirror's file system has less free space; those files stay remote, and downloads resume by the existing
-    back-off. Best effort: a JVM-wide reservation of the bytes downloads in flight still have to write keeps
+    back-off: the mirror (and the NRT reader manager, for a checkpoint) retries a held or failed download on its own
+    when the back-off ends (1 s, doubling, up to 60 s), so a copy becomes local once space frees up even with no new
+    write or listing. Best effort: a JVM-wide reservation of the bytes downloads in flight still have to write keeps
     concurrent downloads from passing the check together.
   - `localBytes`: the bytes on local disk, complete files plus the bytes written so far by downloads in flight, a
     running total, cheap to read.
@@ -1188,7 +1190,9 @@ mean that, for three reasons:
   used as is. With `cluster.routing.allocation.disk.threshold_enabled: false` there is no floor, as the operator turned
   disk protection off. Mirroring thus stops before OpenSearch would start moving shards off the node; best effort (the
   floor's reservations count only downloads, not write-throughs nor other writers), with OpenSearch's own watermark
-  checks as the backstop.
+  checks as the backstop. Once space frees up (or the watermark is raised), a held copy becomes local by itself:
+  lucene-aspen retries each held download after its back-off, at most a minute apart, whether or not the shard sees
+  new writes or anything lists its directory.
 - **Local size (implemented).** `AspenDirectoryFactory.localSizeInBytes` reports a hot shard's `localBytes` (0 for a
   remote shard) through the fork's extension point (fork section, "Local size of remote data"), so `Store.stats`, the
   cluster info and `DiskThresholdDecider` see a hot node's real use. In-flight download bytes count, which keeps the
@@ -1218,13 +1222,14 @@ mean that, for three reasons:
   is local, the copy serves at the time limit with a warning, the wait follows a dynamic update of the recovery
   activity timeout, a promotion is never delayed, a replica promoted while the newest commit's download is held
   keeps every acknowledged write, and a hot replica whose downloads the free-space floor holds back (an absolute high
-  watermark larger than the disk) keeps showing new writes, an NRT point and a commit, then becomes local once the
-  floor is lifted. `AspenDirectoryFactorySuite` covers the open on a hot node returning while its
-  download is held back, a warm node's and a closed index's leftover mirror moved out, a folder never moved while its
-  mirror is open, the trash swept at a shard's open, and `localSizeInBytes` through the store's wrappers;
-  `AspenMirrorsSuite` the folders, the floor from each form of watermark (and its dynamic update), and the trash;
-  `AspenServeFirstWaitSuite` which recoveries wait. `scripts/check-plugin-aspen.sh` runs its data node hot against a
-  real Aspen system and requires mirror files under both of its shard folders, none on the warm node, and no denial.
+  watermark larger than the disk) keeps showing new writes, an NRT point and a commit, then becomes local on its own
+  once the floor is lifted, with nothing listing, refreshing or waiting on its directory. `AspenDirectoryFactorySuite`
+  covers the open on a hot node returning while its download is held back, a warm node's and a closed index's leftover
+  mirror moved out, a folder never moved while its mirror is open, the trash swept at a shard's open, and
+  `localSizeInBytes` through the store's wrappers; `AspenMirrorsSuite` the folders, the floor from each form of
+  watermark (and its dynamic update), and the trash; `AspenServeFirstWaitSuite` which recoveries wait.
+  `scripts/check-plugin-aspen.sh` runs its data node hot against a real Aspen system and requires mirror files under
+  both of its shard folders, none on the warm node, and no denial.
 - **Known limitations.**
   - A tier move downloads the whole shard once per hot copy, and reads it from Aspen; a hot node needs local disk for
     the full size of its shards.
