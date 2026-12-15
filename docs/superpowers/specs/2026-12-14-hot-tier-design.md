@@ -1,6 +1,10 @@
 # Hot tier: mirrored shards on hot nodes
 
-**Status:** approved design, not yet built.
+**Status:** implemented. `docs/Design.md`, "Hot and warm tiers", describes it as built; where they differ, Design.md
+is current. Left to the builder and settled there: the serve-first-off wait sits in an `IndexEventListener`'s
+`beforeIndexShardRecovery` (`AspenServeFirstWait`), before the recovery contacts its source, not before the engine
+opens (there it outlasted the source's prepare-translog request); leftover mirrors move to a trash folder under the
+node's data path, deleted in the background; taking `write.lock` on a mirror shows the newest commit.
 
 ## Intent
 

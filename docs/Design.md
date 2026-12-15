@@ -18,7 +18,10 @@ make this a different replication model from OpenSearch's own, described for ope
 model". Writer failover takes seconds, not the lease: takeovers are ordered by primary term (see "Promotion").
 Caches and warming are implemented, as specified in `docs/superpowers/specs/2026-12-14-caches-and-prewarming-design.md`
 (see "Caches and warming"): node settings for the block cache and its disk tier, and primaries warming new segments as
-replicas do.
+replicas do. Hot and warm tiers are implemented, as specified in `docs/superpowers/specs/2026-12-14-hot-tier-design.md`
+(see "Hot and warm tiers"): a hot node keeps a local mirror of each Aspen shard it hosts, serving before it is complete
+unless `aspen.mirror.serve_first` is off, and an index changes tier by a copy-free relocation; run against a real Aspen
+system with a hot node.
 
 ## What it is
 
@@ -37,9 +40,9 @@ There were two ways to use Aspen under OpenSearch:
   and gets a durable translog from OpenSearch's own remote translog, but nodes keep their local copies and it uses
   little of lucene-aspen: it gains only Aspen's durability, placement and operations.
 - **Route B (chosen):** an `AspenDirectory` per shard, supplied by a store plugin, with replicas reading the primary's
-  index in place instead of copying it, and no local copies at all. Any node can take over a shard by opening its
-  index. It needs a translog in Aspen (OpenSearch's remote translog comes only with its remote segment store) and a
-  replica mode OpenSearch does not have.
+  index in place instead of copying it, and no local copies that anything depends on (a hot node's mirror is a cache:
+  "Hot and warm tiers"). Any node can take over a shard by opening its index. It needs a translog in Aspen (OpenSearch's
+  remote translog comes only with its remote segment store) and a replica mode OpenSearch does not have.
 
 How lucene-aspen's parts map onto OpenSearch's:
 
@@ -48,8 +51,9 @@ How lucene-aspen's parts map onto OpenSearch's:
 | local translog, or remote translog in an object store | `AspenTranslogManager` over an `AspenLog` |
 | shard files on the node's disk, copied to replicas | one `AspenDirectory` per shard (the store plugin), on an Aspen index replicas open in place instead of copying it |
 | document replication (replicas re-index each operation) or segment replication (replicas copy each refresh's new files) | the `SHARED_STORE` replication type: replicas receive no operations and copy no files; they open each published refresh in place through `AspenNrtReaderManager`, polling at the refresh interval (1 s by default), without the primary committing that often |
-| hot tier (local disk) | not used: lucene-aspen's mirror mode (a local copy of each commit read through `MMapDirectory`) is possible later (Open work) |
-| warm tier (remote data, cached on disk) | lucene-aspen's remote mode: block reads from Aspen through the node's block cache, off-heap, with an optional disk tier (`aspen.cache.*`, see "Caches and warming") |
+| hot tier (local disk) | hot nodes (`aspen.node.tier: hot`): lucene-aspen's mirror mode, a full local copy of each shard read through `MMapDirectory`, downloaded in the background while the copy serves, Aspen staying the source of truth (see "Hot and warm tiers") |
+| warm tier (remote data, cached on disk) | warm nodes (the default): lucene-aspen's remote mode, block reads from Aspen through the node's block cache, off-heap, with an optional disk tier (`aspen.cache.*`, see "Caches and warming") |
+| moving an index between tiers (allocation filters, ISM's `allocation` action) | the same allocation filters, as a copy-free relocation; the hot target then downloads its local copy |
 | remote store fence (conditional writes) | lucene-aspen's `write.lock` fence, which every writer transaction and log append checks |
 | replica promotion in seconds | a replica promoted with no data copy: it takes `write.lock` on the index it already reads, at once because its primary term is higher than the old primary's, and replays the shared translog |
 | relocation: the target copies the shard, then takes over | a copy-free hand-off: the source releases `write.lock`, the target takes it and replays the little the translog holds past the source's flush |
@@ -68,9 +72,10 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
 
 - **One copy of the data.** Each shard is one Aspen index (`opensearch/<index UUID>/<shard>`), stored redundantly by
   Aspen across its own hosts, under its allocators' replication; a node keeps only the shard's small `_state` on its
-  disk. Durability, and protection from disk and host loss, is Aspen's job, not the replicas'. So losing every
-  OpenSearch node loses no acknowledged write (with `Durability.REQUEST`), and a red shard (no copy serving) means the
-  data is unreachable through OpenSearch until a copy is allocated, not that it is lost.
+  disk (and, on a hot node, a local copy that is only a cache). Durability, and protection from disk and host loss, is
+  Aspen's job, not the replicas'. So losing every OpenSearch node loses no acknowledged write (with
+  `Durability.REQUEST`), and a red shard (no copy serving) means the data is unreachable through OpenSearch until a copy
+  is allocated, not that it is lost.
 - **`number_of_replicas` adds readers, not copies.** A replica opens the primary's index read-only
   (`AspenReplicaEngine`) and serves searches from it, and stands by to take over. It adds search capacity and faster
   failover (a replica is already open on the index), and no durability: with replicas or without, there is one copy.
@@ -108,10 +113,11 @@ every `index.aspen.enabled` index and requires of it (indices created before it 
   hosts, and draining a node with `cluster.routing.allocation.exclude.*` moves none. Writes pause from the source's
   flush (operations blocked) to the hand-off and are retried, not failed, so the pause grows with what is unflushed,
   not with the shard's size; a small shard moved in about 2 s in `AspenRelocationSuite`.
-- **No local disk.** Aspen shards report no local size to the cluster info, so disk-based allocation charges no node
-  for holding or receiving them (see "Allocation"); the node-level watermarks still apply, since other indices use the
-  node's disk. Index and shard stats still report each shard's full size: its index's size in Aspen, before Aspen's own
-  replication.
+- **No local disk, on warm nodes.** Aspen shards on warm nodes (the default) report no local size to the cluster
+  info, so disk-based allocation charges no node for holding or receiving them (see "Allocation"); the node-level
+  watermarks still apply, since other indices use the node's disk. A hot node keeps a local copy of each Aspen shard it
+  hosts, a cache, and reports its bytes, so disk-based allocation counts them (see "Hot and warm tiers"). Index and
+  shard stats still report each shard's full size: its index's size in Aspen, before Aspen's own replication.
 - **Replicas are not backups.** They read the same data, so a deleted index, a bad mapping change or anything else
   written to the primary is on every replica at once, as with any replication, and there is no second copy to fall
   back on for Aspen's own failures. Protect data with Aspen's redundancy (its pools' replication) and OpenSearch
@@ -134,7 +140,7 @@ Route B needs seams OpenSearch keeps from plugins: on stock OpenSearch the trans
 local translog file, and copy-free replicas could not be built cleanly at all. Changes to OpenSearch are made on its
 branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
 OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
-item 2). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+item 1). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
 
 - **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
   a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,
@@ -225,12 +231,23 @@ item 2). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published 
   there is raised to the global checkpoint it knows of, it creates the lease of its own allocation, and that lease
   counts as current while the routing table still names the old primary.
 - **No local disk for remote data (implemented):** `StoreStats` gains a local size (`getLocalSizeInBytes()`), the part
-  of the store kept on the node's disk: 0 when `Store.isDataRemote()`, otherwise the full size. It crosses the wire from
-  3.11.0 (an older node's stats read back with the full size) and is not in the REST output, so index stats keep the
-  full size. `InternalClusterInfoService` records the local size as the shard's size, so `DiskThresholdDecider` charges
-  a node nothing for holding or receiving such a shard; node-level watermarks, read from the file system, are
-  unchanged. Searchable snapshot shards (whose factory declares remote data) keep reporting their full size, as their
-  disk use is weighed by `WarmDiskThresholdDecider` against the node's file cache.
+  of the store kept on the node's disk: when `Store.isDataRemote()`, what its factory reports (0 by default; see "Local
+  size of remote data" below), otherwise the full size. It crosses the wire from 3.11.0 (an older node's stats read back
+  with the full size) and is not in the REST output, so index stats keep the full size. `InternalClusterInfoService`
+  records the local size as the shard's size, so `DiskThresholdDecider` charges a node nothing for holding or receiving
+  such a shard; node-level watermarks, read from the file system, are unchanged. Searchable snapshot shards (whose
+  factory declares remote data) keep reporting their full size, as their disk use is weighed by
+  `WarmDiskThresholdDecider` against the node's file cache.
+- **Local size of remote data (implemented):** `IndexStorePlugin.DirectoryFactory.localSizeInBytes(IndexSettings,
+  Directory)` (`@ExperimentalApi`, default 0) lets a factory whose data is remote report how much of a store is on the
+  node's disk anyway: a local copy or a cache of it. `Store.stats` asks it, through the `IndexModule` wrapper (which
+  delegates it, as it does `isDataRemote`), only for a store with remote data that is not a searchable snapshot, and
+  reports the answer as the local size, which the cluster info records and `DiskThresholdDecider` weighs; the full
+  size stays the index's size. Without it a store with remote data reported 0 whatever it kept on the node, so a hot
+  node's mirrors would have been invisible to disk-based allocation. The directory it receives is the store's, which
+  may be wrapped (OpenSearch's `StoreDirectory` and size caching, a plugin's wrappers): an implementation unwraps it
+  (`FilterDirectory.unwrap`), as `AspenDirectoryFactory` does. It runs at each stats request, so it must be cheap and
+  must not throw. Every other factory reports as before. Tested in `StoreTests` and `IndexModuleTests`.
 - **Engine stats for plugin engines (implemented):** `Engine.getSegmentInfo(SegmentInfos, boolean)`, which every
   engine's `segments` uses, is `protected final`, and `CompletionStatsCache` (its constructor and `get`) is public, both
   `@ExperimentalApi`, so an engine from an `EngineFactory` outside OpenSearch's engine package (`AspenReplicaEngine`)
@@ -486,6 +503,8 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   - `aspen.index.chunk_size`: new shard indexes' chunk size, default `8mb` (`IndexConfig`'s default).
   - `aspen.cache.memory_size`, `aspen.cache.disk_size`, `aspen.prewarm.max_bytes`, `aspen.prewarm.timeout`: the block
     cache and warming (see "Caches and warming").
+  - `aspen.node.tier`, `aspen.mirror.serve_first`, `aspen.mirror.wait_timeout`: the node's tier and its mirrors (see
+    "Hot and warm tiers").
 
   Operational requirement: every node that may host Aspen shards, or be elected cluster manager, needs these settings,
   with the same values (see Operational requirements below).
@@ -541,27 +560,26 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
 - **Remote data (implemented).** `AspenDirectoryFactory.isDataRemote` is true, through the fork's extension point
   (above), so the shard's state is persisted as `REMOTE` and a restarted node does not look for a local Lucene index.
 - **Restarts (implemented, tested).** A node keeps only each shard's `_state` (the `REMOTE` shard state and the
-  retention leases) on its disk; never a Lucene file or translog file, and nothing it needs: by default a stopped or
-  crashed node's primaries are allocated on other nodes at once (see "Lost primaries" below), so a node coming back
-  finds them gone and its old local shard directories are cleaned up, the Aspen indexes untouched. A full-cluster
-  restart is no different by default: once a cluster manager has recovered the cluster state, the shards allocator
-  places every Aspen primary on whichever data nodes have joined (throttled by
+  retention leases) on its disk, and on a hot node a mirror that recovery never reads; never a translog file, and
+  nothing it needs: by default a stopped or crashed node's primaries are allocated on other nodes at once (see "Lost
+  primaries" below), so a node coming back finds them gone and its old local shard directories are cleaned up, the Aspen
+  indexes untouched. A full-cluster restart is no different by default: once a cluster manager has recovered the cluster
+  state, the shards allocator places every Aspen primary on whichever data nodes have joined (throttled by
   `cluster.routing.allocation.node_initial_primaries_recoveries`), with new allocation ids at raised terms, and
   rebalances them, copy-free, as the other nodes join; shards do not go back to the nodes that held them. What follows
   is the path with `index.shared_store.allocate_lost_primary: false`, as in stock OpenSearch. When the node restarts,
-  the gateway reports its copy
-  (allocation id, in sync) without opening anything local, the primary allocator gives the shard back to it, and the
-  `EXISTING_STORE` recovery opens the same Aspen index (`opensearch/<uuid>/<shard>`): the last Lucene commit from the
-  `AspenDirectory`, then the operations above it replayed from the Aspen translog. After a clean stop `write.lock` is
-  free at once (`AspenDirectory.close` releases its fence and deletes the lease). After a crash the dead process's lease
-  still holds it until `leaseExpiry` after its last renewal; the restarted node's recovery runs at a primary term the
-  reallocation raised, so it takes the lock at once, without waiting for the lease (only an equal-term takeover waits it
-  out, within `lockWait`, see Directory options), and the shard comes back with no failed allocation and no
-  `_cluster/reroute?retry_failed` (`AspenRestartSuite` checks that no copy of the index ever shows a failed allocation
-  in the cluster manager's routing table across the crash and restart). No cluster-applier-thread path takes
-  `write.lock` on an Aspen store: checked by an assertion on the thread name in every `obtainLock` of the restart tests
-  (through the store's directory and the translog provider's), which never fired; every `write.lock` was taken on a
-  `generic` thread (recoveries). Only `newDirectory`, which opens the Aspen index without a lock, runs on the applier
+  the gateway reports its copy (allocation id, in sync) without opening anything local, the primary allocator gives the
+  shard back to it, and the `EXISTING_STORE` recovery opens the same Aspen index (`opensearch/<uuid>/<shard>`): the last
+  Lucene commit from the `AspenDirectory`, then the operations above it replayed from the Aspen translog. After a clean
+  stop `write.lock` is free at once (`AspenDirectory.close` releases its fence and deletes the lease). After a crash the
+  dead process's lease still holds it until `leaseExpiry` after its last renewal; the restarted node's recovery runs at
+  a primary term the reallocation raised, so it takes the lock at once, without waiting for the lease (only an
+  equal-term takeover waits it out, within `lockWait`, see Directory options), and the shard comes back with no failed
+  allocation and no `_cluster/reroute?retry_failed` (`AspenRestartSuite` checks that no copy of the index ever shows a
+  failed allocation in the cluster manager's routing table across the crash and restart). No cluster-applier-thread path
+  takes `write.lock` on an Aspen store: checked by an assertion on the thread name in every `obtainLock` of the restart
+  tests (through the store's directory and the translog provider's), which never fired; every `write.lock` was taken on
+  a `generic` thread (recoveries). Only `newDirectory`, which opens the Aspen index without a lock, runs on the applier
   thread.
 - **Lost primaries (implemented, tested).** With no replica, a primary whose node is lost is allocated on another
   eligible node at once (the fork's `index.shared_store.allocate_lost_primary`, on by default; fork section). Its
@@ -693,28 +711,29 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   no grant. The assembly first discarded `META-INF/native/` with the rest of `META-INF/`, which only that run showed;
   `build.sbt` now keeps it.
 - **A real Aspen system (implemented).** `scripts/check-plugin-aspen.sh <opensearch-checkout> <aspen-checkout>`
-  bootstraps a one-host Aspen system with the Aspen checkout's `aspen` launcher (ports 47750 UDP, 47751 and 47752
-  TCP, away from Aspen's defaults), creates a replicated pool for shard indexes, installs the plugin zip into two copies
-  of the fork's local distribution and starts two nodes, a cluster manager (ports 19210 and 19310) and a data node
-  (19211 and 19311), each with `aspen.client.config` (the bootstrap's client config, copied into the node's config
-  directory) and both allocators set to the pool. It then creates an `index.aspen.enabled` index (two shards, one
-  replica), waits for green, checks the `aspen` store type and the `SHARED_STORE` replication type, indexes and
-  searches documents, and requires a search with `preference=_replica` to find as many as one with
-  `preference=_primary` within 10 s of a `refresh=true` bulk request (the replicas catch up by polling Aspen; a run
-  took about half a second). It checks that no local `index` or `translog` directory exists under either node's shard
-  paths, takes a snapshot of the index into a file system repository (`path.repo`) and requires it to succeed with no
-  failed shard, restores it under a new name and requires the restored index green, `aspen` and `SHARED_STORE`, with
-  every document found on its primaries and its replicas, no local `index` or `translog` directory, and a write
-  accepted, then deletes it (and later requires the cleaner's log line for it too). It checks that quiche is loaded
-  (and reports epoll and zstd-jni), deletes the original index, waits for its
-  `aspen_deletions` entry to appear in the cluster state API (or for the cleaner's `deleted the Aspen indexes of index
-  [<uuid>]` log line, should the deletion finish between two polls) and then to go, and requires that log line; it
-  fails if the index's UUID could not be read, as every check matching on it would then pass vacuously. It fails on any
-  `Denied` or `SecurityException` in either node's logs. It refuses to start if any of its ports is in use (an Aspen
-  host or node there is someone else's), keeps everything in a temporary directory, and stops every process on exit.
-  Like `check-plugin-loads.sh`, it uses whichever local distribution of the fork was built last (`localDistro`'s, or
-  the linux tar's install), judged by its server jar, so a stale one left by an older build is not picked. Run it
-  after `sbt pluginZip` and after any change to the client path, the policy or dependencies.
+  bootstraps a one-host Aspen system with the Aspen checkout's `aspen` launcher (ports 47750 UDP, 47751 and 47752 TCP,
+  away from Aspen's defaults), creates a replicated pool for shard indexes, installs the plugin zip into two copies of
+  the fork's local distribution and starts two nodes, a warm cluster manager (ports 19210 and 19310) and a hot data node
+  (19211 and 19311, `aspen.node.tier: hot`), each with `aspen.client.config` (the bootstrap's client config, copied into
+  the node's config directory) and both allocators set to the pool. It then creates an `index.aspen.enabled` index (two
+  shards, one replica), waits for green, checks the `aspen` store type and the `SHARED_STORE` replication type, indexes
+  and searches documents, and requires a search with `preference=_replica` to find as many as one with
+  `preference=_primary` within 10 s of a `refresh=true` bulk request (the replicas catch up by polling Aspen; a run took
+  about half a second). It checks that no local `index` or `translog` directory exists under either node's shard paths,
+  that the hot node has downloaded mirror files under both of its shard folders (`aspen-mirror`, within 30 s) and the
+  warm node has no mirror folder, takes a snapshot of the index into a file system repository (`path.repo`) and requires
+  it to succeed with no failed shard, restores it under a new name and requires the restored index green, `aspen` and
+  `SHARED_STORE`, with every document found on its primaries and its replicas, no local `index` or `translog` directory,
+  and a write accepted, then deletes it (and later requires the cleaner's log line for it too). It checks that quiche is
+  loaded (and reports epoll and zstd-jni), deletes the original index, waits for its `aspen_deletions` entry to appear
+  in the cluster state API (or for the cleaner's `deleted the Aspen indexes of index [<uuid>]` log line, should the
+  deletion finish between two polls) and then to go, and requires that log line; it fails if the index's UUID could not
+  be read, as every check matching on it would then pass vacuously. It fails on any `Denied` or `SecurityException` in
+  either node's logs. It refuses to start if any of its ports is in use (an Aspen host or node there is someone else's),
+  keeps everything in a temporary directory, and stops every process on exit. Like `check-plugin-loads.sh`, it uses
+  whichever local distribution of the fork was built last (`localDistro`'s, or the linux tar's install), judged by its
+  server jar, so a stale one left by an older build is not picked. Run it after `sbt pluginZip` and after any change to
+  the client path, the policy or dependencies.
 - **Operational requirements.**
   - Every node of the cluster runs the plugin, whether or not it hosts Aspen shards: the `aspen_deletions` custom is
     part of the cluster state on the wire, and a node without the plugin cannot read it.
@@ -728,6 +747,9 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
     unassigned until `POST _cluster/reroute?retry_failed=true` (Shard to Aspen index above).
   - Direct memory covers `aspen.cache.memory_size` (256 MiB by default) besides Netty's buffers, and data nodes with
     `aspen.cache.disk_size` set have that much disk free under their first data path (see "Caches and warming").
+  - Hot nodes (`aspen.node.tier: hot`) need local disk for the full size of the Aspen shards they host, below the
+    high disk watermark: past it their mirrors stop downloading and serve the rest remotely (see "Hot and warm
+    tiers"). Hot and warm nodes also carry the node attribute the operator's allocation filters use.
 - **Known limitations.**
   - `RemoveCorruptedShardDataCommand` (`opensearch-shard remove-corrupted-data`) rewrites the shard's state file
     with the default `IndexDataLocation.LOCAL`, as it does for searchable snapshot indices (existing OpenSearch
@@ -745,9 +767,10 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
 
 ## Caches and warming (implemented)
 
-OpenSearch serves hot data from local disk and caches remote data on disk (its warm tier). Here every shard reads in
-lucene-aspen's remote mode, through a block cache with an optional disk tier: the counterpart of the warm tier. Every
-copy warms the segments a refresh adds before searches see them. See
+OpenSearch serves hot data from local disk and caches remote data on disk (its warm tier). Here every shard on a warm
+node (the default) reads in lucene-aspen's remote mode, through a block cache with an optional disk tier: the
+counterpart of the warm tier (hot nodes are in "Hot and warm tiers"). Every copy warms the segments a refresh adds
+before searches see them. See
 `docs/superpowers/specs/2026-12-14-caches-and-prewarming-design.md`.
 
 - **Node settings (implemented).** Node-scoped, not dynamic (`AspenNodeSettings`):
@@ -971,15 +994,16 @@ different replication model" gives the operators' account of what this changes.
   `cancel`) while the target is taking the lock: the target's close does not wait for its engine creation, so the
   target either takes the lock and gives it up as the reset closes its engine, or, its shard closed first, never
   takes it, and the source reopens its writer at once and stays the one primary. Each ends with no failed allocation and every acknowledged write.
-- **Allocation (implemented).** Aspen shards report 0 local bytes to the cluster info (the fork's local store size), so
-  `DiskThresholdDecider` charges neither a node holding one nor a relocation target for it, and never moves one off a
-  node for disk; the node-level watermarks still apply, as they measure the node's real disk, which other indices use
-  (a node past the low watermark takes no new shard, Aspen ones included). `AspenRelocationSuite` checks that a node
-  with less free space above the high watermark than the shard's size accepts the Aspen shard and refuses a local
-  shard of the same size. Replicas are placed by the deciders alone, on any eligible node at once: the fork's replica
-  allocator needs no store match for a shared store and never delays a replica whose node left. So are primaries with
-  no active copy, unless `index.shared_store.allocate_lost_primary` is off (see "Lost primaries"). The same-shard rule
-  and awareness apply unchanged.
+- **Allocation (implemented).** Aspen shards on warm nodes report 0 local bytes to the cluster info (the fork's local
+  store size), so `DiskThresholdDecider` charges neither a node holding one nor a relocation target for it, and never
+  moves one off a node for disk (on a hot node a shard reports its mirror's bytes: see "Hot and warm tiers"); the
+  node-level watermarks still apply, as they measure the node's real disk, which other indices use (a node past the low
+  watermark takes no new shard, Aspen ones included). `AspenRelocationSuite` checks that a node with less free space
+  above the high watermark than the shard's size accepts the Aspen shard and refuses a local shard of the same size.
+  Replicas are placed by the deciders alone, on any eligible node at once: the fork's replica allocator needs no store
+  match for a shared store and never delays a replica whose node left. So are primaries with no active copy, unless
+  `index.shared_store.allocate_lost_primary` is off (see "Lost primaries"). The same-shard rule and awareness apply
+  unchanged.
 - **Failure modes.** A replica that cannot reach Aspen logs its failed poll and keeps serving its current reader; a
   reader whose files are gone falls back to the last commit (lucene-aspen). A primary whose publish fails leaves
   replicas on the previous point (warn on the primary; the next refresh publishes again); one whose publish fails
@@ -1008,6 +1032,195 @@ different replication model" gives the operators' account of what this changes.
   - Each replica shard reads Aspen once per refresh interval, even when nothing changed (Key trade-offs).
   - No replication lag statistics or backpressure: segment replication's stats and pressure service do not apply to
     `SHARED_STORE` indices, and a replica's lag is visible only in its search results.
+
+## Hot and warm tiers (implemented)
+
+OpenSearch runs data in tiers: in its hot-warm architecture nodes carry an attribute the operator names (say
+`node.attr.temp: hot` or `warm`), and an index moves between tiers by allocation filtering
+(`index.routing.allocation.require.temp: warm`), usually through Index State Management's `allocation` action as the
+index ages. Hot nodes serve from local disk; warm nodes trade latency for capacity. "Caches and warming" is the warm
+tier: remote reads through the node's block cache. On a hot node every Aspen shard copy, primary or replica, also keeps
+a full local copy of its index, a lucene-aspen mirror read through `MMapDirectory`, while Aspen stays the only source of
+truth: the local copy is a cache, never read by recovery and never needed. Moving an index between tiers is
+OpenSearch's own allocation, a relocation, which stays the copy-free hand-off of "Relocation"; there is no new API. The
+reason is completeness, so that an operator's hot/warm lifecycle carries over to Aspen indices; no measured latency
+problem is behind it. Specified in `docs/superpowers/specs/2026-12-14-hot-tier-design.md`.
+
+- **Node settings (implemented).** Node-scoped, not dynamic (`AspenNodeSettings`):
+  - `aspen.node.tier`: `warm` (the default) or `hot`; any other value fails node startup.
+  - `aspen.mirror.serve_first` (default `true`): whether a hot copy serves before its local copy is complete (below).
+  - `aspen.mirror.wait_timeout` (default `20m`): the longest a new hot copy waits for its local copy with serve-first
+    off.
+
+  On a node without `aspen.client.config` they have no effect, and the startup warning names those set. The tier
+  belongs to the node: every Aspen shard of an open index on a hot node is mirrored, and there is no tier per index on
+  one node. The operator also gives hot and warm nodes the attribute their allocation filters use; the plugin neither
+  reads nor requires it, as its name is the operator's choice. Set both. A node's tier may change across a restart:
+  hot to warm moves each shard's mirror out as the shard opens, warm to hot downloads, serving first.
+- **lucene-aspen's serve-first mirror mode (implemented there).** General features of lucene-aspen's mirror mode, each
+  behind a `MirrorOptions` field whose default keeps its earlier behaviour (`MirrorOptions(path, downloadParallelism,
+  waitOnOpen, showBeforeLocal, minFreeBytes)`; see lucene-aspen's `docs/Design.md`):
+  - `waitOnOpen = false`: `AspenDirectory.open` returns once the lease is in place, showing the newest commit at once,
+    local or not; what is not local is read remotely through the block cache while the commit downloads. A commit
+    shown before it is local parses `segments_N` and the `.si` files from the local copy when present, else remotely
+    (not downloaded first), so the free-space floor never fails an open.
+  - `showBeforeLocal = true`: a refresh of the file table shows a newer commit at once and starts its download, and
+    `AspenNrtReaderManager` shows a winning checkpoint at once. With it false, commits and checkpoints are shown only
+    once local, and a shown commit that is not local (from the open) moves to a newer one at once.
+  - Inputs that switch: an input opened remotely for a file still downloading switches to the local file once it is
+    downloaded, the master input and every clone and slice at its own position, without the caller doing anything;
+    readers already open move to local files file by file, without reopening.
+  - `minFreeBytes`, a free-space floor read at each check: no download, nor a write-through's local copy, starts while
+    the mirror's file system has less free space; those files stay remote, and downloads resume by the existing
+    back-off. Best effort: a JVM-wide reservation of the bytes downloads in flight still have to write keeps
+    concurrent downloads from passing the check together.
+  - `localBytes`: the bytes on local disk, complete files plus the bytes written so far by downloads in flight, a
+    running total, cheap to read.
+  - `waitUntilLocal(timeout)`: waits until the shown commit (or checkpoint) is local and says whether it is; false at
+    the time limit or while the floor holds the download back, never a failure.
+  - Taking `write.lock` on a mirror shows the newest commit at that moment, local or not (the promotion of a hot
+    replica relies on it, below).
+  - No local writes after close: downloads in flight stop and delete their temporary files, and one that completes
+    after close does not commit its file, so nothing recreates files in a shard folder OpenSearch has removed.
+- **The mirror folder (implemented).** `<shard data path>/aspen-mirror` (`AspenMirrors`), beside the shard's `_state`;
+  lucene-aspen keeps the index in a subfolder named by its registry UUID, holding `mirror.lock`, a `manifest` and the
+  files, named by file id. On a hot node `newDirectory` opens the shard's directory with that mirror, the node's block
+  cache for remote reads, `showBeforeLocal` from `aspen.mirror.serve_first` and the free-space floor (below), and
+  always with `waitOnOpen = false`, whatever the setting, as it runs on the cluster applier thread within 10 s. Being
+  under the shard folder, the mirror is OpenSearch's to clean up: `IndicesStore` deletes a relocated-away or
+  no-longer-assigned copy's shard folder once the shard is active elsewhere, and index deletion removes the index's
+  folders on every node, shards not open there included. A shard that comes back to a node whose folder is still there
+  reuses its complete files (lucene-aspen checks them at open). OpenSearch has no startup sweep of stale shard
+  folders, so the mirror of a shard that moved elsewhere while its node was down stays until `IndicesStore`
+  re-evaluates that shard, once every copy is active: accepted for a cache. No `plugin-security.policy` grant is
+  needed, as the folder is under `path.data` (`scripts/check-plugin-aspen.sh` runs a hot node).
+- **Warm nodes, closed indices and leftover mirrors (implemented).** A warm node's shards are remote, as before. A
+  closed index's shards (`IndexMetadata.State.CLOSE`, which stay allocated with a read-only engine) are remote on a hot
+  node too: they serve no searches, so downloading them whole would only spend disk and Aspen reads. A shard that opens
+  remote moves a leftover `aspen-mirror` (a node switched from hot to warm, an index closed) out of its shard folder
+  with one atomic rename, on the applier thread under the shard's lock, into
+  `<node data path>/aspen-mirror-trash/<index UUID>-<shard>-<random>`, never while a mirror in that folder is open in
+  this JVM (test clusters run several nodes in one). The trash folder is outside every shard and index folder, so
+  OpenSearch never deletes it nor collides with its deletions. A background daemon thread (`aspen-mirror-delete`)
+  empties the trash: at node start for each of the node's data paths, and at every shard open for that shard's root
+  data path, so a crash mid-delete leaves nothing for good (the trash under a custom `index.data_path` root is swept
+  only when a shard there opens). A failed move or delete is logged at debug and tried again at the next open, or left
+  for OpenSearch's removal of the shard folder.
+- **Serve first (implemented, the default).** A hot copy serves reads and writes as soon as it opens, reading remotely
+  what is not yet local while its local copy downloads in the background, and reads move to the local copy as files
+  become local. Nothing waits for a download: not the directory's open, not the shard's recovery, not a relocation
+  hand-off, not a replica's refresh. The primary's own new files are local at once (lucene-aspen's write-through); a
+  hot replica shows a refresh at once and reads its new files remotely until they arrive. `Prewarm` skips files that
+  are not local in mirror mode, as they are downloading whole and warming them remotely would double the transfer, so
+  a refresh's new files on a hot replica are served cold from Aspen until local.
+- **Serve-first off (implemented).** With `aspen.mirror.serve_first: false`, mirrors show only commits and checkpoints
+  that are local (`showBeforeLocal = false`), so a hot replica shows a refresh only once its new files are downloaded,
+  and a new hot copy waits for its local copy before it serves:
+  - The wait is `AspenServeFirstWait`, an `IndexEventListener` that `onIndexModule` adds to every Aspen index on a hot
+    node with serve-first off. Its `beforeIndexShardRecovery` runs on the target's `generic` thread before the recovery
+    contacts its source (never the applier or a transport thread). It waits only for a peer recovery target of a
+    shared-store index: a new replica, or a relocation target (a replica's or a primary's). The directory still opened
+    without waiting; the wait calls `waitUntilLocal` in steps of 5 s, ending early if the shard is closed meanwhile (a
+    cancelled relocation, a removed replica).
+  - Not in the engine factory, where it was first put: there the target opens its engine while its source waits for
+    the answer to its prepare-translog request, which times out after `indices.recovery.internal_action_retry_timeout`
+    (1 minute by default) and fails the recovery. Before the source is contacted only the recovery activity timeout
+    applies.
+  - The wait is at most `min(aspen.mirror.wait_timeout, indices.recovery.recovery_activity_timeout - 1 minute)`, and
+    at least 0 (`AspenNodeSettings.effectiveWait`): the activity timeout (30 minutes by default) fails a recovery that
+    shows no activity that long. It is dynamic, so the plugin tracks its current value and reads it at each wait.
+  - At the limit, or as soon as the free-space floor holds the download back (`waitUntilLocal` returning before its
+    time), the copy serves anyway, reading what is not local from Aspen, and logs one warning naming the shard, about
+    how many bytes are still remote and the reason.
+  - A relocation to a hot node therefore completes its hand-off only once the target's copy is local, or at the limit.
+  - Cost: a waiting recovery holds its node's incoming recovery slot
+    (`cluster.routing.allocation.node_concurrent_incoming_recoveries`, 2 by default) and, for a relocation, the
+    source's outgoing slot, for up to the wait, throttling other recoveries on those nodes.
+  - Promotion and a primary's own recovery (`EXISTING_STORE`: a restart, a lost primary allocated elsewhere) never
+    wait. A promoted hot replica under serve-first off may show an older local commit while the newest one
+    downloads; its engine reads the newest commit's sequence numbers, and its `IndexWriter` opens the newest commit,
+    because lucene-aspen shows the newest commit once `write.lock` is taken (the engine's fence takes it before
+    `InternalEngine` reads the last commit). Otherwise the engine would start from an older commit's sequence numbers
+    under a writer holding the newer one.
+
+### Serve-first off is a preference, not a guarantee
+
+Operators may read `aspen.mirror.serve_first: false` as "a hot copy never serves until it is fully local". It does not
+mean that, for three reasons:
+
+- **A bounded wait.** A new hot copy (a new replica or a relocation target) waits at most `aspen.mirror.wait_timeout`
+  (20 minutes by default) for its local copy, capped at one minute under `indices.recovery.recovery_activity_timeout`,
+  as OpenSearch fails a recovery idle that long (30 minutes by default). Without a bound, a shard larger than the
+  node's free space, a download held back by the disk floor, or a slow Aspen system would leave a relocation or a new
+  replica stuck for good, with nothing to show the operator but a recovery that never ends. 20 minutes covers about
+  120 GB at 100 MB/s; the setting raises it up to the cap, and raising `indices.recovery.recovery_activity_timeout`
+  raises the cap.
+- **Serve, not fail, at the limit.** Past the wait, or while the disk floor holds the download back, the copy serves
+  anyway, reading what is not local from Aspen as every warm copy does, and logs a warning naming the shard and how
+  much is still remote. Failing the recovery instead would make OpenSearch retry the allocation up to
+  `index.allocation.max_retries` times, each retry on a hot node meeting the same download and the same disk, then leave
+  the shard unassigned until `_cluster/reroute?retry_failed`: a stuck relocation stays on its source (harmless), but a
+  new replica leaves the index yellow, with less search capacity and slower failover. Remote reads are always correct,
+  so serving is the safer failure.
+- **Never on promotion or a primary's recovery.** A promoted replica, a primary recovering after a restart and a lost
+  primary allocated on another node never wait, whatever the setting: until they finish, the shard takes no writes
+  (promotion) or serves nothing (a primary's recovery: the shard is red), so a wait of up to 20 minutes would turn a
+  failover of seconds into an outage. Only new replicas and relocation targets wait, as the existing copy keeps
+  serving meanwhile; only the moment the new copy takes over is delayed.
+
+### Disk, behaviour and tests
+
+- **The free-space floor (implemented).** It follows the cluster's high disk watermark
+  (`cluster.routing.allocation.disk.watermark.high`), through a `DiskThresholdSettings` the plugin builds from the
+  cluster service's settings and that tracks their dynamic updates, read at every check: a percentage or ratio becomes
+  that share of the mirror's file system's total size as free bytes (90% used means 10% free), an absolute value is
+  used as is. With `cluster.routing.allocation.disk.threshold_enabled: false` there is no floor, as the operator turned
+  disk protection off. Mirroring thus stops before OpenSearch would start moving shards off the node; best effort (the
+  floor's reservations count only downloads, not write-throughs nor other writers), with OpenSearch's own watermark
+  checks as the backstop.
+- **Local size (implemented).** `AspenDirectoryFactory.localSizeInBytes` reports a hot shard's `localBytes` (0 for a
+  remote shard) through the fork's extension point (fork section, "Local size of remote data"), so `Store.stats`, the
+  cluster info and `DiskThresholdDecider` see a hot node's real use. In-flight download bytes count, which keeps the
+  cluster info honest while a shard is mid-download. Known gap, accepted: a shard moving from a warm node to a hot one
+  is charged its source copy's local size, 0, so the decider admits it without counting the download; the floor keeps
+  the node safe, and the decider sees the real size once it is local.
+- **Behaviour, end to end.**
+  - *Warm to hot.* ISM, or an operator, changes the index's allocation filter. Each shard relocates, copy-free, to a
+    hot node: the target opens its mirror without waiting, recovers as a replica, takes the writer role at the hand-off
+    and serves at once, reading remotely; its copy fills in the background and reads switch to it file by file (under
+    serve-first off the target waits first, as above). Each hot copy downloads its own full copy, so a tier move reads
+    the index's size from Aspen once per copy on hot nodes.
+  - *Hot to warm.* The target on a warm node serves in remote mode; once the relocation is done, OpenSearch deletes the
+    source's shard folder, mirror included.
+  - *Promotion on a hot node.* The replica's mirror is already filling or full; the new engine's `write.lock` shows the
+    newest commit, read remotely where not yet local. Never waits.
+  - *Restart.* A restarted hot node reuses the complete local files of the shards that come back to it.
+  - *Moving away mid-download.* The source closes its directory (no local writes after close), then OpenSearch removes
+    its shard folder once the shard is active elsewhere.
+  - *Index deletion.* OpenSearch deletes the index's local folders on every node; the cluster manager deletes the Aspen
+    indexes, as before.
+- **Tests (implemented).** `AspenHotTierSuite`, on the in-process cluster with hot and warm nodes: a hot node mirrors
+  under the shard folder and a warm node does not; a warm-to-hot relocation hands off without waiting for the download
+  and its reads end local; hot to warm and index deletion remove the mirror folder, a move mid-download included; a
+  restarted hot node reuses its files; a node restarted from hot to warm deletes its leftover mirror; the cluster info
+  records a mirrored shard's local size; with serve-first off, a relocation to a hot node hands off only once the copy
+  is local, the copy serves at the time limit with a warning, the wait follows a dynamic update of the recovery
+  activity timeout, a promotion is never delayed, and a replica promoted while the newest commit's download is held
+  keeps every acknowledged write. `AspenDirectoryFactorySuite` covers the open on a hot node returning while its
+  download is held back, a warm node's and a closed index's leftover mirror moved out, a folder never moved while its
+  mirror is open, the trash swept at a shard's open, and `localSizeInBytes` through the store's wrappers;
+  `AspenMirrorsSuite` the folders, the floor from each form of watermark (and its dynamic update), and the trash;
+  `AspenServeFirstWaitSuite` which recoveries wait. `scripts/check-plugin-aspen.sh` runs its data node hot against a
+  real Aspen system and requires mirror files under both of its shard folders, none on the warm node, and no denial.
+- **Known limitations.**
+  - A tier move downloads the whole shard once per hot copy, and reads it from Aspen; a hot node needs local disk for
+    the full size of its shards.
+  - Under serve-first off a hot replica lags further: it shows a refresh only once the refresh's new files are local.
+    Under serve-first, a refresh's new files on a hot replica are read cold from Aspen until they arrive (not warmed).
+  - The decider admits a warm-to-hot move without counting its download (Local size above).
+  - The mirror of a shard that moved while its node was down lingers until `IndicesStore` removes it.
+  - Mirror mode is supported on Linux only, as lucene-aspen's is, and one mirror directory per shard folder and index
+    may be open per JVM (lucene-aspen's `MirrorInUse`).
 
 ## Constraints
 
@@ -1045,6 +1258,9 @@ different replication model" gives the operators' account of what this changes.
 - **Replicas poll Aspen.** Each replica shard does one file-table listing and one object read per refresh interval
   (1 s by default), changed or not, so read load grows with replica shards and shorter intervals; in exchange no file
   is copied and no operation is sent to a replica, and a replica lags by up to one interval.
+- **A hot copy is a full download.** Each hot copy of a shard downloads the whole shard, so a tier move reads the
+  index from Aspen once per hot copy and each hot node needs disk for its shards' full size; in exchange reads are
+  local, and nothing waits for the download unless serve-first is off.
 - **Oversized operations are chunked, not atomic.** An operation larger than `AspenLog`'s record limit (16 MiB by
   default) is split across several records, which may commit in separate Aspen transactions; a writer that breaks
   between them leaves an incomplete set that reads ignore (see the manager's *Oversized operations*). Refusing it
@@ -1053,14 +1269,15 @@ different replication model" gives the operators' account of what this changes.
 ## Open work
 
 See `Todo.txt`, in priority order (copy-free replicas, promotion and relocation, failover in seconds, a lost
-primary allocated on any node, and caches and warming are implemented: see above): upstream OpenSearch changes. Each
-item lists what it needs from lucene-aspen.
+primary allocated on any node, caches and warming, and hot and warm tiers are implemented: see above): upstream
+OpenSearch changes, then OpenSearch's tiering API. Each item lists what it needs from lucene-aspen.
 
-Possible later, not planned: OpenSearch's hot tier through lucene-aspen's mirror mode (a full local copy of each shard
-read through `MMapDirectory`), per index or per node. It needs more than a setting: a mirror directory's open blocks
-until its newest commit is local, but `newDirectory` runs on the cluster applier thread within 10 s; nothing would
-remove a mirror's local copy when its index is deleted or its shard moves; and mirror replicas lag further, as they
-download each checkpoint before showing it. Taken up if remote mode with a disk tier proves too slow in practice.
+Later (`Todo.txt` item 2), not planned yet: OpenSearch's tiering API (`POST /<index>/_tier/_warm`, `index.tiering.state`,
+`index.store.data_locality`) for Aspen indices, mapping an index's data locality to mirror or remote mode, so that one
+node can serve some indices mirrored and others remote. The fork's tiering service is built around remote-backed
+storage throughout (its validators, warm-role nodes, the file cache), so it is much more fork work than node tiers,
+for a newer, less used API; the mirror work carries over. Also left out: a size-limited ("hybrid") mirror, which
+warm nodes with a disk tier serve.
 
 A node creating many Aspen shards in one cluster state can still lag: `newDirectory`'s bounds are per shard (2 s for
 the connection, 10 s to open), and the shards of one cluster state are created one after another on the applier

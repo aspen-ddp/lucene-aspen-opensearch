@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Runs the plugin against a real Aspen system: bootstraps a one-host Aspen system from an Aspen checkout, creates a
 # pool for shard indexes, installs the plugin zip into two copies of a local OpenSearch distribution, starts two nodes
-# connected to Aspen (a cluster manager and a data node), creates an index.aspen.enabled index with one replica,
-# indexes documents and searches them on the primaries and on the replicas (which read the primaries' Aspen indexes in
-# place), snapshots the index into a file system repository and restores it under a new name (searched on its
-# primaries and replicas, then deleted), deletes the index and checks that the cluster manager
+# connected to Aspen (a warm cluster manager and a hot data node), creates an index.aspen.enabled index with one
+# replica, indexes documents and searches them on the primaries and on the replicas (which read the primaries' Aspen
+# indexes in place), checks that the hot node mirrors each shard copy it holds under the shard's folder and the warm
+# node mirrors nothing, snapshots the index into a file system repository and restores it under a new name (searched
+# on its primaries and replicas, then deleted), deletes the index and checks that the cluster manager
 # deleted its Aspen indexes (aspen_deletions and the cleaner's log line), and checks that the plugin's security policy
 # denied nothing and that Netty's native libraries loaded.
 # Everything lives in a scratch directory under $TMPDIR (or /tmp), removed on exit; every process is stopped on exit.
@@ -123,9 +124,10 @@ start_node() { # home name http-port transport-port extra-settings...
 home="$scratch/os"
 start_node "$home" check-node "$port" "$transport" > "$scratch/os.out" 2>&1 &
 os_pid=$!
-# The data node has its own block cache with a disk tier under its data path (aspen.cache.*)
+# The data node has its own block cache with a disk tier under its data path (aspen.cache.*), and is a hot node: it
+# mirrors each shard copy it holds (aspen.node.tier). The first node is warm, the default
 start_node "$scratch/os2" check-node-2 "$port2" "$transport2" -Enode.roles=data -Easpen.cache.memory_size=32mb \
-  -Easpen.cache.disk_size=64mb > "$scratch/os2.out" 2>&1 &
+  -Easpen.cache.disk_size=64mb -Easpen.node.tier=hot > "$scratch/os2.out" 2>&1 &
 os2_pid=$!
 h="127.0.0.1:$port"
 up=0
@@ -188,6 +190,26 @@ if find "$home/data" "$scratch/os2/data" -path "*/indices/$uuid/*" \( -name inde
   fail "a local index or translog directory exists under a shard path"
 fi
 echo "Indexed and searched documents in index $uuid"
+
+# The hot node mirrors each of its two shard copies under the shard's folder (<shard path>/aspen-mirror/<index
+# registry UUID>/), downloading in the background: written under path.data, with no policy grant. Downloaded files are
+# named by file id; mirror.lock, manifest and temporary files do not count. The warm node mirrors nothing
+mirror_files() { # shard folder: the downloaded files of its mirror
+  find "$1/aspen-mirror" -mindepth 2 -type f ! -name mirror.lock ! -name manifest ! -name '*.tmp' 2>/dev/null || true
+}
+mirrored=0
+for _ in $(seq 1 150); do
+  mirrored=0
+  for s in 0 1; do
+    if [ -n "$(mirror_files "$scratch/os2/data/nodes/0/indices/$uuid/$s")" ]; then mirrored=$((mirrored + 1)); fi
+  done
+  [ "$mirrored" -eq 2 ] && break
+  sleep 0.2
+done
+[ "$mirrored" -eq 2 ] || fail "the hot node mirrors $mirrored of its 2 shard copies (no files under aspen-mirror)"
+[ -z "$(find "$home/data" -name 'aspen-mirror*' 2>/dev/null)" ] || fail "the warm node has a mirror folder"
+echo "The hot node mirrors both shards: $(mirror_files "$scratch/os2/data/nodes/0/indices/$uuid/0" | wc -l) and" \
+  "$(mirror_files "$scratch/os2/data/nodes/0/indices/$uuid/1" | wc -l) local files; the warm node none"
 
 # The data node's disk tier gets block files from its shard copies' reads: allowed under path.data with no policy
 # grant. Disk writes are asynchronous, so poll

@@ -11,33 +11,49 @@ refresh-level visibility (AspenNrtPublisher, AspenNrtReaderManager), and a durab
 that a new writer replays. See ../lucene-aspen/docs/Design.md.
 
 This project stores each shard once, in Aspen: an AspenDirectory per shard, replicas reading the primary's index in
-place, no local copies ("copy-free shards", route B in docs/Design.md). Built and tested: the translog
-(AspenEnginePlugin supplies, through the fork's translog provider, a translog over AspenLog that keeps no local files;
-docs/Design.md, "The translog"); the store plugin (an AspenDirectory per shard over one AspenClient per node, restarts
-that reopen the shard's Aspen index, index deletion by the cluster manager; "The store plugin"); and copy-free
-replicas, promotion and relocation (the fork's SHARED_STORE replication type, replicas over AspenNrtReaderManager, a
-promoted replica or relocation target taking write.lock and replaying the shared translog; "Copy-free replicas,
-promotion and relocation"), run against a real Aspen system with a replica (scripts/check-plugin-aspen.sh); writer
-failover in seconds (takeovers ordered by primary term; "Promotion"); a lost primary allocated on any node (the
-fork's index.shared_store.allocate_lost_primary; "Lost primaries"), which closed the last failover gap; and caches and
-warming (node settings for the block cache, off-heap, with an optional disk tier under the node's data path, the
-counterpart of OpenSearch's warm tier; primaries warm new segments as replicas do; "Caches and warming"). Item 1 is
-long-term cleanup. lucene-aspen stays agnostic of its users:
-changes it needs for an item are made there when the item needs them, and published locally (sbt
-publishLocal). Each item lists them under "Needs from lucene-aspen". Copy-free replicas needed one, made without a
-stored format change: AspenNrtPublisher takes optional user data for each published point (the primary term and
-sequence-number checkpoints), carried in the point's SegmentInfos, which the checkpoint record already stored. Writer
-failover needed a fencing token: stored in the fence (a new FenceState field, 0 for existing fences) and set per
-AspenDirectory, so a takeover at a higher token does not wait for the lease and one at a lower token fails at once.
+place, no local copies a shard needs ("copy-free shards", route B in docs/Design.md). Built and tested: the translog
+(AspenEnginePlugin supplies, through the fork's translog provider, a translog over AspenLog that keeps no local
+files; docs/Design.md, "The translog"); the store plugin (an AspenDirectory per shard over one AspenClient per node,
+restarts that reopen the shard's Aspen index, index deletion by the cluster manager; "The store plugin"); and
+copy-free replicas, promotion and relocation (the fork's SHARED_STORE replication type, replicas over
+AspenNrtReaderManager, a promoted replica or relocation target taking write.lock and replaying the shared translog;
+"Copy-free replicas, promotion and relocation"), run against a real Aspen system with a replica
+(scripts/check-plugin-aspen.sh); writer failover in seconds (takeovers ordered by primary term; "Promotion"); a lost
+primary allocated on any node (the fork's index.shared_store.allocate_lost_primary; "Lost primaries"), which closed
+the last failover gap; caches and warming (node settings for the block cache, off-heap, with an optional disk tier
+under the node's data path, the counterpart of OpenSearch's warm tier; primaries warm new segments as replicas do;
+"Caches and warming"); and hot and warm tiers (a node setting makes a node hot, mirroring each Aspen shard it hosts
+locally with lucene-aspen's serve-first mirror mode, and indices change tier by OpenSearch's allocation filters as
+copy-free relocations; the fork reports a store's local size; "Hot and warm tiers"). Item 1 is long-term cleanup;
+item 2 is for later. lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the
+item needs them, and published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen".
+Copy-free replicas needed one, made without a stored format change: AspenNrtPublisher takes optional user data for
+each published point (the primary term and sequence-number checkpoints), carried in the point's SegmentInfos, which
+the checkpoint record already stored. Writer failover needed a fencing token: stored in the fence (a new FenceState
+field, 0 for existing fences) and set per AspenDirectory, so a takeover at a higher token does not wait for the
+lease and one at a lower token fails at once. The hot tier needed lucene-aspen's serve-first mirror mode
+(MirrorOptions: open without waiting, show before local, a free-space floor; inputs that switch to the local copy,
+localBytes, waitUntilLocal, no local writes after close), general mirror features.
 
 1. Propose the fork's OpenSearch changes upstream
    Gap: the plugin runs only on the fork's lucene-on-aspen branch, which must be rebased on each upstream release.
    Recommended fix: propose upstream the extension points made on the branch: the translog provider, the remote data
-   location of a store, and the shared-store replication type with its recovery, promotion, relocation and
-   replica and primary allocation changes (all built; docs/Design.md, "OpenSearch fork"), each as its own pull
-   request with its tests.
+   location of a store and its local size, and the shared-store replication type with its recovery, promotion,
+   relocation and replica and primary allocation changes (all built; docs/Design.md, "OpenSearch fork"), each as its
+   own pull request with its tests.
    In those pull requests: move the StoreStats wire gate (the local size, gated on Version.V_3_11_0 on the branch) to
    the version the change lands in, and call out that index.unassigned.node_left.delayed_timeout is ignored for
    SHARED_STORE indices.
    Then target a stock OpenSearch release that includes them.
    Needs from lucene-aspen: nothing.
+
+2. OpenSearch's tiering API for Aspen indices (later)
+   Gap: Aspen indices change tier only through node tiers and allocation filters (aspen.node.tier, docs/Design.md,
+   "Hot and warm tiers"). OpenSearch's tiering API (POST /<index>/_tier/_warm, index.tiering.state,
+   index.store.data_locality) does not apply to them, and one node cannot serve some Aspen indices mirrored and
+   others remote.
+   Recommended fix: in the fork, let the tiering service accept SHARED_STORE indices and carry an index's data
+   locality to the directory factory, which picks mirror or remote mode per index; the plugin then mirrors by index
+   rather than by node. The service assumes remote-backed storage throughout (its validators, warm-role nodes, the
+   file cache), so this is much fork work for a newer, less used API. Only if operators ask for it.
+   Needs from lucene-aspen: nothing new (mirror and remote mode, serve-first, already built).
