@@ -25,7 +25,8 @@ import scala.jdk.CollectionConverters.*
   * from the registry, with leases naming the node's id. Releasing a node never shuts down the shared client.
   *
   * Each directory of the `aspen` store type is wrapped in a `TestAspenSystems.CrashableDirectory`, registered under the
-  * system and the node's name, so a test can make the node behave as a crashed process (`TestAspenSystems.crash`)
+  * system and the node's name, so a test can make the node behave as a crashed process (`TestAspenSystems.crash`).
+  * A hot node (`aspen.node.tier: hot`) mirrors its shards as a real one does
   */
 class TestAspenPlugin extends AspenEnginePlugin:
   override def getSettings: java.util.List[Setting[?]] =
@@ -33,8 +34,8 @@ class TestAspenPlugin extends AspenEnginePlugin:
 
   override protected def newAspenNode(settings: Settings, environment: Environment, nodeId: String): Option[AspenNode] =
     val system = TestAspenSystems.get(TestAspenPlugin.SystemSetting.get(settings))
-    Some(new AspenNode(system.client, system.config, system.options.copy(holder = nodeId))(
-      using system.executionContext))
+    Some(new AspenNode(system.client, system.config, system.options.copy(holder = nodeId),
+      mirror = nodeMirrorOptions)(using system.executionContext))
 
   override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
     val factory = super.getDirectoryFactories.get(AspenStoreSettings.StoreType)
@@ -51,6 +52,9 @@ class TestAspenPlugin extends AspenEnginePlugin:
       override def isDataRemote(indexSettings: IndexSettings): Boolean = factory.isDataRemote(indexSettings)
 
       override def isStoreShared(indexSettings: IndexSettings): Boolean = factory.isStoreShared(indexSettings)
+
+      override def localSizeInBytes(indexSettings: IndexSettings, directory: Directory): Long =
+        factory.localSizeInBytes(indexSettings, directory)
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenStoreSettings.StoreType, tracking)
 
   override protected def aspenRetryFloor: FiniteDuration = 200.millis

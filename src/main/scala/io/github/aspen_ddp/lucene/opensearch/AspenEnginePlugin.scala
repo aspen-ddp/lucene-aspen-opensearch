@@ -1,12 +1,13 @@
 package io.github.aspen_ddp.lucene.opensearch
 
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
-import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, PrewarmOptions}
+import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, MirrorOptions, PrewarmOptions}
 import org.apache.logging.log4j.LogManager
 import org.opensearch.cluster.NamedDiff
 import org.opensearch.cluster.node.DiscoveryNode
 import org.opensearch.monitor.jvm.JvmInfo
 import org.opensearch.cluster.metadata.{IndexMetadata, IndexNameExpressionResolver, Metadata}
+import org.opensearch.cluster.routing.allocation.DiskThresholdSettings
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.{Setting, Settings}
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry
@@ -15,7 +16,7 @@ import org.opensearch.core.xcontent.{NamedXContentRegistry, XContentParser}
 import org.opensearch.env.{Environment, NodeEnvironment}
 import org.opensearch.index.{IndexModule, IndexSettings}
 import org.opensearch.index.engine.EngineFactory
-import org.opensearch.index.shard.IndexSettingProvider
+import org.opensearch.index.shard.{IndexSettingProvider, ShardPath}
 import org.opensearch.index.translog.TranslogProvider
 import org.opensearch.plugins.{EnginePlugin, IndexStorePlugin, Plugin}
 import org.opensearch.repositories.RepositoriesService
@@ -50,6 +51,11 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
     */
   @volatile private var nodeCache: Option[(Option[BlockCache], PrewarmOptions)] = None
 
+  /** On a hot node with `aspen.client.config`, each shard's mirror (`AspenMirrors.mirrorOptions`), set once by
+    * `createComponents`; `None` on a warm node
+    */
+  @volatile private var nodeMirror: Option[ShardPath => MirrorOptions] = None
+
   /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
   private lazy val aspenPool = Executors.newCachedThreadPool(AspenEnginePlugin.daemonThreads("aspen-node"))
 
@@ -62,9 +68,11 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
 
   /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup),
     * builds the node's block cache (`AspenNodeCache`: a memory size over the JVM's direct memory limit, or a disk tier
-    * that cannot be opened, fails startup) and starts connecting to Aspen in the background: an unreachable Aspen
-    * system fails only Aspen shards, until it is reachable. On a node without `aspen.client.config` the cache and
-    * warming settings have no effect, and a warning names those set
+    * that cannot be opened, fails startup), on a hot node its shards' mirror policy (whose free-space floor follows the
+    * cluster's high disk watermark, through a `DiskThresholdSettings` that tracks its dynamic updates) and starts
+    * connecting to Aspen in the background: an unreachable Aspen system fails only Aspen shards, until it is
+    * reachable. On a node without `aspen.client.config` the cache, warming and hot tier settings have no effect, and a
+    * warning names those set
     */
   override def createComponents(client: Client, clusterService: ClusterService, threadPool: ThreadPool,
                                 resourceWatcherService: ResourceWatcherService, scriptService: ScriptService,
@@ -81,6 +89,9 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
       nodeCache = Some((AspenNodeCache.build(settings, nodeEnvironment.nodeDataPaths()(0),
         DiscoveryNode.isDataNode(settings), JvmInfo.jvmInfo().getMem.getDirectMemoryMax.getBytes),
         AspenNodeSettings.prewarmOptions(settings)))
+      if AspenNodeSettings.isHot(settings) then
+        val thresholds = new DiskThresholdSettings(clusterService.getSettings, clusterService.getClusterSettings)
+        nodeMirror = Some(AspenMirrors.mirrorOptions(AspenNodeSettings.MirrorServeFirst.get(settings), thresholds))
       given ExecutionContext = aspenContext
       val connection = AspenNodeConnection(
         () => newAspenNode(settings, environment, nodeId).getOrElse(throw new IllegalStateException(
@@ -137,7 +148,8 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
         // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
         // nothing reaches a pool other than the bootstrap pool
         network.startIoThread(client)
-        Some(new AspenNode(client, config, nodeDirectoryOptions(nodeId), release)(using aspenContext))
+        Some(new AspenNode(client, config, nodeDirectoryOptions(nodeId), release, nodeMirrorOptions)(
+          using aspenContext))
       catch
         case e: Throwable =>
           release()
@@ -151,6 +163,9 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
     val (cache, prewarm) = nodeCache.getOrElse(throw new IllegalStateException(
       "the node's block cache is built by createComponents, on a node with aspen.client.config"))
     AspenNode.directoryOptions(nodeId, cache.getOrElse(BlockCache.shared), prewarm)
+
+  /** On a hot node, each shard's mirror (`AspenNode.mirror`); `None` on a warm node, and before `createComponents` */
+  protected final def nodeMirrorOptions: Option[ShardPath => MirrorOptions] = nodeMirror
 
   /** The node's `AspenNode`, for what needs the node's Aspen client off the cluster applier thread (index deletion):
     * `None` on a node without `aspen.client.config`; otherwise waits up to `aspenConnectWait` for the connection, and
