@@ -35,10 +35,12 @@ import scala.util.Try
   * The constructor starts all nodes and waits until they form a cluster. The calls block: in an `AspenOpenSearchSuite`
   * they run inside `blockingly`, and `close` too, before the test's in-memory system is shut down
   *
-  * @param settings added to every node's settings, last
+  * @param settings added to every node's settings
+  * @param nodeSettings node `i`'s own settings, added last (read again at each start, so a restart can change them)
   * @param plugins added to every node's plugins (such as `MockInternalClusterInfoService.TestPlugin`)
   */
 final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY,
+                        nodeSettings: Int => Settings = _ => Settings.EMPTY,
                         plugins: Seq[Class[? <: Plugin]] = Seq.empty)
     extends AutoCloseable:
   require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
@@ -109,12 +111,15 @@ final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, set
 
   /** Node `i` dies, as a crashed process would: its Aspen directories stop renewing their leases, write nothing more
     * and release nothing (see `TestAspenSystems.crash`), so its shards' `write.lock` fences stay held until their
-    * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster
+    * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster. A dead process
+    * also holds no local file: once the node is closed, its directories' mirrors are closed as its exit would
+    * (`TestAspenSystems.CrashableDirectory.exit`), so the node can start again on its data path
     */
   def crashNode(i: Int, await: Boolean = true): Unit =
     node(i)
-    TestAspenSystems.crash(systemId, nodeName(i))
-    stopNode(i, await)
+    val crashed = TestAspenSystems.crash(systemId, nodeName(i))
+    try stopNode(i, await)
+    finally crashed.foreach(_.exit())
 
   /** Starts node `i` again, with its name, port and data path, and waits until it has joined the cluster */
   def startNode(i: Int): Unit =
@@ -164,7 +169,7 @@ final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, set
     * `InternalTestCluster` does, only one node has `cluster.initial_cluster_manager_nodes`, so the first election has a
     * single candidate (several candidates starting together collide, each warning that its publication failed)
     */
-  private def nodeSettings(i: Int, bootstrap: Boolean): Settings =
+  private def settingsOf(i: Int, bootstrap: Boolean): Settings =
     val config = TestAspenSystems.get(systemId).config
     val home = baseDir.resolve(nodeName(i))
     Settings.builder()
@@ -188,11 +193,12 @@ final class TestCluster(val systemId: String, dataNodes: Int, baseDir: Path, set
       .put(AspenNodeSettings.ChunkSize.getKey, s"${config.chunkSize}b")
       .put(TestAspenPlugin.SystemSetting.getKey, systemId)
       .put(settings)
+      .put(nodeSettings(i))
       .build()
 
   private def startNode(i: Int, bootstrap: Boolean): Unit =
     Files.createDirectories(baseDir.resolve(nodeName(i)))
-    val n = new MockNode(nodeSettings(i, bootstrap), (TestCluster.Plugins.asScala ++ plugins).asJava)
+    val n = new MockNode(settingsOf(i, bootstrap), (TestCluster.Plugins.asScala ++ plugins).asJava)
     try
       n.start()
     catch

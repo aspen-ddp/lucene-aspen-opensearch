@@ -1,0 +1,315 @@
+package io.github.aspen_ddp.lucene.opensearch
+
+import io.github.aspen_ddp.lucene.{AspenDirectory, DirectoryOptions}
+import io.github.aspen_ddp.lucene.impl.LocalMirror
+import org.apache.lucene.store.FilterDirectory
+import org.opensearch.action.index.IndexRequest
+import org.opensearch.action.support.WriteRequest
+import org.opensearch.cluster.{ClusterInfoService, MockInternalClusterInfoService}
+import org.opensearch.common.Priority
+import org.opensearch.common.settings.Settings
+import org.opensearch.common.unit.TimeValue
+import org.opensearch.indices.IndicesService
+
+import java.io.IOException
+import java.nio.file.{Files, Path}
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+
+/** The hot/warm lifecycle on a cluster: nodes 0 and 1 are hot (`aspen.node.tier: hot`, `node.attr.temp: hot`), node 2
+  * warm (`node.attr.temp: warm`), and each index is placed by `index.routing.allocation.require.temp`. A hot node
+  * mirrors its shards under their shard folders, a warm node reads Aspen; a shard moving between them, a deleted index
+  * and a node restarted on another tier leave no mirror behind. See "Plugin" in
+  * docs/superpowers/specs/2026-12-14-hot-tier-design.md
+  *
+  * Downloads are held with `LocalMirror.beforeAnyFile`, for the files of the test's own index only (other suites'
+  * mirrors share the JVM). The hook runs on the directories' `ExecutionContext`, which here is the suite's serial one,
+  * the in-memory Aspen system's own: blocking it would stall Aspen. So a held download fails instead, and the mirror
+  * retries it after its back-off once the hold is lifted
+  */
+class AspenHotTierSuite extends AspenOpenSearchSuite:
+  /** Short leases, so a crashed node's `write.lock` is free a few seconds after its renewals stop */
+  private val hotOptions: DirectoryOptions =
+    clusterOptions.copy(leaseRenewInterval = 200.millis, leaseExpiry = 3.seconds, lockWait = 4.seconds)
+
+  private val Hot = Seq(0, 1)
+  private val Warm = 2
+
+  private val Docs = 200
+
+  /** Node `i`'s tier settings; `tier(i)` gives its `aspen.node.tier` (by default its place: hot or warm) */
+  private def tierSettings(tier: Int => String = i => if Hot.contains(i) then "hot" else "warm")(i: Int): Settings =
+    Settings.builder()
+      .put(AspenNodeSettings.NodeTier.getKey, tier(i))
+      .put("node.attr.temp", if Hot.contains(i) then "hot" else "warm")
+      .build()
+
+  private def withTiers[T](tier: Int => String = i => if Hot.contains(i) then "hot" else "warm",
+                           plugins: Seq[Class[? <: org.opensearch.plugins.Plugin]] = Seq.empty)
+                          (body: TestCluster => T) =
+    withCluster(3, hotOptions, nodeSettings = tierSettings(tier), plugins = plugins)(body)
+
+  /** One shard, no replica, placed on the nodes whose `temp` attribute is `temp`. The shard waits for its node when
+    * that node is down (AspenLostPrimarySuite), so a restarted node gets it back
+    */
+  private def aspenIndex(temp: String): Settings =
+    Settings.builder()
+      .put("index.number_of_shards", 1)
+      .put("index.number_of_replicas", 0)
+      .put(AspenEnginePlugin.Enabled.getKey, true)
+      .put("index.shared_store.allocate_lost_primary", false)
+      .put("index.routing.allocation.require.temp", temp)
+      .build()
+
+  /** Creates `index` on the `temp` nodes with `Docs` documents in two flushed commits */
+  private def create(cluster: TestCluster, index: String, temp: String): Unit =
+    cluster.client().admin().indices().prepareCreate(index).setSettings(aspenIndex(temp)).get()
+    cluster.waitForGreen(index)
+    for batch <- 0 until 2 do
+      val bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.WAIT_UNTIL)
+      for i <- batch * Docs / 2 until (batch + 1) * Docs / 2 do
+        bulk.add(new IndexRequest(index).id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+      val response = bulk.get()
+      withClue(response.buildFailureMessage()):
+        response.hasFailures shouldBe false
+      cluster.client().admin().indices().prepareFlush(index).setForce(true).setWaitIfOngoing(true).get()
+
+  private def count(cluster: TestCluster, index: String): Long =
+    cluster.client(cluster.running.head).prepareSearch(index).setSize(0).setTrackTotalHits(true).get()
+      .getHits.getTotalHits.value()
+
+  /** Sets `index`'s placement to the `temp` nodes and waits until its shard has settled there */
+  private def moveTo(cluster: TestCluster, index: String, temp: String): Unit =
+    cluster.client().admin().indices().prepareUpdateSettings(index)
+      .setSettings(Settings.builder().put("index.routing.allocation.require.temp", temp)).get()
+    settle(cluster, index)
+    val node = cluster.nodeOf(index, 0)
+    withClue(s"$index's shard is on ${cluster.nodeName(node)}: "):
+      (if temp == "hot" then Hot.contains(node) else node == Warm) shouldBe true
+
+  /** Waits until `index` is green, with no shard relocating or initializing */
+  private def settle(cluster: TestCluster, index: String): Unit =
+    val health = cluster.client(cluster.running.head).admin().cluster().prepareHealth(index)
+      .setWaitForGreenStatus().setWaitForNoRelocatingShards(true).setWaitForNoInitializingShards(true)
+      .setWaitForEvents(Priority.LANGUID).setTimeout(TimeValue.timeValueSeconds(60)).get()
+    withClue(s"$index did not settle: "):
+      health.isTimedOut shouldBe false
+
+  /** The `AspenDirectory` of `index`'s shard on `node` */
+  private def directory(cluster: TestCluster, node: Int, index: String): AspenDirectory =
+    val indices = cluster.node(node).injector().getInstance(classOf[IndicesService])
+    val shard = indices.indexServiceSafe(cluster.state.metadata.index(index).getIndex).getShard(0)
+    FilterDirectory.unwrap(shard.store().directory()) match
+      case d: AspenDirectory => d
+      case other => fail(s"$index's directory on ${cluster.nodeName(node)} is a ${other.getClass.getName}")
+
+  /** Where `node` keeps the mirror of `index`'s shard */
+  private def mirrorFolder(cluster: TestCluster, node: Int, index: String): Path =
+    val paths = cluster.shardPaths(node, index, 0)
+    paths should have size 1
+    paths.head.resolve(AspenMirrors.Folder)
+
+  /** The trash folder under `node`'s data path */
+  private def trashFolder(cluster: TestCluster, node: Int): Path =
+    AspenMirrors.trash(cluster.node(node).getNodeEnvironment.nodeDataPaths().head)
+
+  private def isEmptyOrAbsent(dir: Path): Boolean =
+    !Files.exists(dir) || {
+      val listing = Files.list(dir)
+      try !listing.iterator.hasNext
+      finally listing.close()
+    }
+
+  /** The file ids of `index`'s shard, read through its directory on `node` */
+  private def fileIds(cluster: TestCluster, node: Int, index: String): Set[UUID] =
+    val dir = directory(cluster, node, index)
+    dir.lookupEntries(dir.listAll().toSeq).values.map(_.fileId).toSet
+
+  /** Polls `condition` every 50 ms until it holds, failing after `timeout` */
+  private def eventually(timeout: FiniteDuration, what: => String)(condition: => Boolean): Unit =
+    val deadline = timeout.fromNow
+    while !condition do
+      if deadline.isOverdue() then
+        fail(s"$what did not happen within $timeout")
+      Thread.sleep(50)
+
+  /** Holds the downloads of the files `ids`, after letting the first `pass` of them through, until `release`: each
+    * held download fails (see the class comment), counted in `held`
+    */
+  private final class DownloadHold(ids: Set[UUID], pass: Int = 0):
+    val held = new AtomicInteger
+    private val passed = new AtomicInteger
+    @volatile private var holding = true
+
+    def release(): Unit = holding = false
+
+    LocalMirror.beforeAnyFile = id =>
+      if holding && ids.contains(id) && passed.incrementAndGet() > pass then
+        held.incrementAndGet()
+        throw new IOException(s"test: the download of $id is held")
+
+  /** Runs `body` with downloads of `ids` held, and lifts the hook whatever happens */
+  private def holdingDownloads[T](ids: Set[UUID], pass: Int = 0)(body: DownloadHold => T): T =
+    val hold = new DownloadHold(ids, pass)
+    try body(hold)
+    finally
+      hold.release()
+      LocalMirror.beforeAnyFile = _ => ()
+
+  atest("a shard on a hot node mirrors under its shard folder; on a warm node it does not"):
+    withTiers(): cluster =>
+      create(cluster, "hot", "hot")
+      create(cluster, "warm", "warm")
+      val hot = cluster.nodeOf("hot", 0)
+      Hot should contain(hot)
+      cluster.nodeOf("warm", 0) shouldBe Warm
+      val hotDir = directory(cluster, hot, "hot")
+      hotDir.localMirror should not be empty
+      hotDir.waitUntilLocal(60.seconds) shouldBe true
+      hotDir.localBytes should be > 0L
+      val folder = mirrorFolder(cluster, hot, "hot")
+      Files.isDirectory(folder) shouldBe true
+      isEmptyOrAbsent(folder) shouldBe false
+      val warmDir = directory(cluster, Warm, "warm")
+      warmDir.localMirror shouldBe empty
+      warmDir.localBytes shouldBe 0L
+      Files.exists(mirrorFolder(cluster, Warm, "warm")) shouldBe false
+      count(cluster, "hot") shouldBe Docs
+      count(cluster, "warm") shouldBe Docs
+
+  atest("warm to hot: the relocation hands off without waiting for the download, and reads end local"):
+    withTiers(): cluster =>
+      create(cluster, "moving", "warm")
+      val ids = fileIds(cluster, Warm, "moving")
+      holdingDownloads(ids): hold =>
+        // Green while every download of the shard's files is held
+        moveTo(cluster, "moving", "hot")
+        val hot = cluster.nodeOf("moving", 0)
+        val dir = directory(cluster, hot, "moving")
+        eventually(30.seconds, "a download of the moved shard reaching the hold")(hold.held.get > 0)
+        dir.waitUntilLocal(200.millis) shouldBe false
+        count(cluster, "moving") shouldBe Docs
+        hold.release()
+        // The held downloads are retried after their back-off
+        dir.waitUntilLocal(120.seconds) shouldBe true
+        dir.localBytes should be > 0L
+        count(cluster, "moving") shouldBe Docs
+
+  atest("hot to warm and index deletion remove the mirror folder, a move mid-download included"):
+    withTiers(): cluster =>
+      // Hot to warm, the mirror complete
+      create(cluster, "cooled", "hot")
+      val hot = cluster.nodeOf("cooled", 0)
+      directory(cluster, hot, "cooled").waitUntilLocal(60.seconds) shouldBe true
+      val cooledFolder = mirrorFolder(cluster, hot, "cooled")
+      Files.isDirectory(cooledFolder) shouldBe true
+      moveTo(cluster, "cooled", "warm")
+      eventually(30.seconds, s"$cooledFolder deleted")(!Files.exists(cooledFolder))
+      count(cluster, "cooled") shouldBe Docs
+
+      // Warm to hot to warm, moved back while the download is under way: one file local, the others held
+      create(cluster, "bounced", "warm")
+      val ids = fileIds(cluster, Warm, "bounced")
+      holdingDownloads(ids, pass = 1): hold =>
+        moveTo(cluster, "bounced", "hot")
+        val to = cluster.nodeOf("bounced", 0)
+        val bouncedFolder = mirrorFolder(cluster, to, "bounced")
+        eventually(30.seconds, "a download of the moved shard reaching the hold")(hold.held.get > 0)
+        directory(cluster, to, "bounced").waitUntilLocal(200.millis) shouldBe false
+        Files.isDirectory(bouncedFolder) shouldBe true
+        moveTo(cluster, "bounced", "warm")
+        hold.release()
+        eventually(30.seconds, s"$bouncedFolder deleted")(!Files.exists(bouncedFolder))
+        count(cluster, "bounced") shouldBe Docs
+
+      // Index deletion
+      create(cluster, "deleted", "hot")
+      val node = cluster.nodeOf("deleted", 0)
+      directory(cluster, node, "deleted").waitUntilLocal(60.seconds) shouldBe true
+      val deletedFolder = mirrorFolder(cluster, node, "deleted")
+      Files.isDirectory(deletedFolder) shouldBe true
+      cluster.client().admin().indices().prepareDelete("deleted").get().isAcknowledged shouldBe true
+      eventually(30.seconds, s"$deletedFolder deleted")(!Files.exists(deletedFolder))
+      Hot.foreach(n => eventually(30.seconds, s"${cluster.nodeName(n)}'s trash emptied")(
+        isEmptyOrAbsent(trashFolder(cluster, n))))
+      succeed
+
+  atest("a restarted hot node reuses its local files"):
+    withTiers(): cluster =>
+      create(cluster, "kept", "hot")
+      val node = cluster.nodeOf("kept", 0)
+      // The shard's node is not the cluster manager, so the cluster keeps one while it is down
+      val victim =
+        if node != cluster.clusterManager then node
+        else
+          cluster.client().admin().cluster().prepareReroute().add(
+            new org.opensearch.cluster.routing.allocation.command.MoveAllocationCommand("kept", 0,
+              cluster.nodeName(node), cluster.nodeName(Hot.find(_ != node).get))).get()
+          settle(cluster, "kept")
+          cluster.nodeOf("kept", 0)
+      victim should not be cluster.clusterManager
+      directory(cluster, victim, "kept").waitUntilLocal(60.seconds) shouldBe true
+
+      def restartAndCheck(how: String)(stop: => Unit): Unit =
+        stop
+        cluster.startNode(victim)
+        settle(cluster, "kept")
+        withClue(s"after a $how: "):
+          cluster.nodeOf("kept", 0) shouldBe victim
+          val dir = directory(cluster, victim, "kept")
+          dir.waitUntilLocal(60.seconds) shouldBe true
+          dir.localMirror.get.downloadsStarted shouldBe 0L
+          count(cluster, "kept") shouldBe Docs
+
+      restartAndCheck("clean stop")(cluster.stopNode(victim))
+      restartAndCheck("crash")(cluster.crashNode(victim))
+      succeed
+
+  atest("a node restarted from hot to warm deletes its leftover mirror"):
+    // Node 0 keeps its `temp: hot` attribute, so the index's shard returns to it, but restarts warm
+    val tiers = new AtomicReference(Map(0 -> "hot", 1 -> "hot", 2 -> "warm"))
+    withTiers(i => tiers.get()(i)): cluster =>
+      val node = 0
+      cluster.client().admin().indices().prepareCreate("leftover").setSettings(Settings.builder()
+        .put(aspenIndex("hot")).put("index.routing.allocation.require._name", cluster.nodeName(node))).get()
+      cluster.waitForGreen("leftover")
+      cluster.nodeOf("leftover", 0) shouldBe node
+      val bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.WAIT_UNTIL)
+      for i <- 0 until Docs do
+        bulk.add(new IndexRequest("leftover").id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+      bulk.get().hasFailures shouldBe false
+      cluster.client().admin().indices().prepareFlush("leftover").setForce(true).setWaitIfOngoing(true).get()
+      directory(cluster, node, "leftover").waitUntilLocal(60.seconds) shouldBe true
+      val folder = mirrorFolder(cluster, node, "leftover")
+      Files.isDirectory(folder) shouldBe true
+      // Not the cluster manager while it restarts: the cluster keeps one
+      if cluster.clusterManager == node then
+        cluster.stopNode(node)
+        cluster.startNode(node)
+        settle(cluster, "leftover")
+      cluster.clusterManager should not be node
+      cluster.stopNode(node)
+      tiers.updateAndGet(_.updated(node, "warm"))
+      cluster.startNode(node)
+      settle(cluster, "leftover")
+      cluster.nodeOf("leftover", 0) shouldBe node
+      directory(cluster, node, "leftover").localMirror shouldBe empty
+      eventually(30.seconds, s"$folder deleted")(!Files.exists(folder))
+      eventually(30.seconds, "the trash emptied")(isEmptyOrAbsent(trashFolder(cluster, node)))
+      count(cluster, "leftover") shouldBe Docs
+
+  atest("the cluster info records a mirrored shard's local size"):
+    withTiers(plugins = Seq(classOf[MockInternalClusterInfoService.TestPlugin])): cluster =>
+      create(cluster, "hot", "hot")
+      create(cluster, "warm", "warm")
+      directory(cluster, cluster.nodeOf("hot", 0), "hot").waitUntilLocal(60.seconds) shouldBe true
+      val infoService = cluster.node(cluster.clusterManager).injector().getInstance(classOf[ClusterInfoService])
+        .asInstanceOf[MockInternalClusterInfoService]
+      val info = infoService.refresh()
+      def size(index: String): Long =
+        val routing = cluster.state.routingTable.index(index).shard(0).primaryShard
+        Option(info.getShardSize(routing)).map(_.longValue).getOrElse(fail(s"no size for $routing"))
+      size("hot") should be > 0L
+      size("warm") shouldBe 0L

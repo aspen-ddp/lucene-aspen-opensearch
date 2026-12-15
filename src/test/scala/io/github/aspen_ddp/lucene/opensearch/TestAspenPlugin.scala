@@ -122,12 +122,17 @@ object TestAspenSystems:
     * silently), and no longer releases anything on close (neither the directory nor a lock obtained through it). The
     * `AspenDirectory`s are left open, their `write.lock` fences held under leases that expire `leaseExpiry` after their
     * last renewal. The node's translog reaches the same `AspenDirectory` unwrapped, so it too keeps the fence.
-    * Directories the node opens later (after a restart) are not affected
+    * Directories the node opens later (after a restart) are not affected. Returns the crashed directories, for
+    * `CrashableDirectory.exit` once the node is closed
     */
-  def crash(systemId: String, nodeName: String): Unit =
+  def crash(systemId: String, nodeName: String): Seq[CrashableDirectory] =
     val open = directories.remove((systemId, nodeName))
-    if open != null then
-      open.forEach(_.crash())
+    if open == null then
+      Seq.empty
+    else
+      val crashed = open.asScala.toSeq
+      crashed.foreach(_.crash())
+      crashed
 
   /** How long each `write.lock` node `nodeName` of `systemId` obtained took, oldest first */
   def writeLockWaits(systemId: String, nodeName: String): Seq[FiniteDuration] =
@@ -169,6 +174,13 @@ object TestAspenSystems:
     private[TestAspenSystems] def crash(): Unit =
       crashed = true
       aspen.stopLeaseRenewal()
+
+    /** What the crashed process's exit releases on the node's disk: the directory's local mirror (its folder's lock,
+      * and lucene-aspen's one-mirror-per-folder claim in this JVM), so the node can start again on its data path.
+      * Nothing in Aspen is released: the directory stays open, its leases expiring on their own
+      */
+    def exit(): Unit =
+      aspen.localMirror.foreach(_.close())
 
     private def ensureAlive(): Unit =
       if crashed then
