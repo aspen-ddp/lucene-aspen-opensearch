@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.lucene.{BlockCache, IndexConfig, PrewarmOptions}
 import org.opensearch.common.unit.TimeValue
 import org.opensearch.common.settings.{Setting, Settings}
+import org.opensearch.indices.recovery.RecoverySettings
 import org.opensearch.core.common.unit.{ByteSizeUnit, ByteSizeValue}
 
 import java.nio.file.Path
@@ -68,17 +69,63 @@ object AspenNodeSettings:
   val PrewarmTimeout: Setting[TimeValue] = Setting.timeSetting("aspen.prewarm.timeout",
     TimeValue.timeValueMillis(DefaultPrewarm.timeout.toMillis), TimeValue.ZERO, Setting.Property.NodeScope)
 
+  /** The node's tier: `hot` nodes keep a full local mirror of the shards they host, `warm` nodes (the default) read
+    * from Aspen through the block cache. Must be `hot` or `warm`
+    */
+  val NodeTier: Setting[String] = new Setting[String]("aspen.node.tier", "warm", (value: String) =>
+    if value == "hot" || value == "warm" then value
+    else throw new IllegalArgumentException(s"aspen.node.tier must be hot or warm, not \"$value\""),
+    Setting.Property.NodeScope)
+
+  /** Whether a hot node's new replica may serve while its local mirror is still downloading; true unless set.
+    *
+    * '''Serve-first off is a preference, not a guarantee.''' Operators may read `aspen.mirror.serve_first: false` as
+    * "a hot copy never serves until it is fully local". It does not mean that. With it off, a recovering replica on a
+    * hot node (a new replica or a relocation target) waits for its local copy only up to `effectiveWait`; past that
+    * it serves anyway, reading what is not yet local from Aspen while the download continues, and logs a warning,
+    * rather than failing the recovery. The same holds while the disk floor holds the download back. Promotion of a
+    * replica and a primary's recovery never wait, whatever the setting: until they finish the shard takes no writes
+    * or serves nothing, so a wait would turn a failover of seconds into an outage.
+    *
+    * Why: a failed recovery is retried (`index.allocation.max_retries` times, each meeting the same download and
+    * disk) and then leaves the shard unassigned until `_cluster/reroute?retry_failed`; and OpenSearch fails a
+    * recovery that is idle for `indices.recovery.recovery_activity_timeout` anyway, so the wait must stay under it
+    * (`effectiveWait`). Remote reads are always correct, so serving is the safer failure.
+    * See "Serve-first off is a preference, not a guarantee" in docs/superpowers/specs/2026-12-14-hot-tier-design.md
+    */
+  val MirrorServeFirst: Setting[java.lang.Boolean] =
+    Setting.boolSetting("aspen.mirror.serve_first", true, Setting.Property.NodeScope)
+
+  /** The longest a recovering replica on a hot node waits for its local copy with serve-first off; 20m unless set.
+    * `effectiveWait` caps it under OpenSearch's recovery activity timeout
+    */
+  val MirrorWaitTimeout: Setting[TimeValue] = Setting.timeSetting("aspen.mirror.wait_timeout",
+    TimeValue.timeValueMinutes(20), TimeValue.ZERO, Setting.Property.NodeScope)
+
   def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize, CacheMemorySize,
-    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout)
+    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst, MirrorWaitTimeout)
+
+  def isHot(settings: Settings): Boolean = NodeTier.get(settings) == "hot"
+
+  /** The wait of serve-first off: `aspen.mirror.wait_timeout`, at most one minute under
+    * `indices.recovery.recovery_activity_timeout` (which fails a recovery idle that long), and at least 0
+    */
+  def effectiveWait(settings: Settings): FiniteDuration =
+    val wait = MirrorWaitTimeout.get(settings).millis
+    val cap = RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING.get(settings).millis - 60000L
+    math.max(0L, math.min(wait, cap)).millis
 
   /** The warming limits of the node's shard directories; the extensions are lucene-aspen's default list */
   def prewarmOptions(settings: Settings): PrewarmOptions =
     DefaultPrewarm.copy(maxBytes = PrewarmMaxBytes.get(settings).getBytes,
       timeout = PrewarmTimeout.get(settings).millis.millis)
 
-  /** The keys of the block cache and warming settings that `settings` sets, in `all`'s order */
-  def cacheSettingsSet(settings: Settings): Seq[String] =
-    Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout).filter(_.exists(settings)).map(_.getKey)
+  /** The keys of the block cache, warming and hot tier settings that `settings` sets, in `all`'s order: those that
+    * mean nothing on a node without an Aspen client
+    */
+  def clientOnlySettingsSet(settings: Settings): Seq[String] =
+    Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst,
+      MirrorWaitTimeout).filter(_.exists(settings)).map(_.getKey)
 
   /** Parses `pool:<uuid>` or `group:<uuid>`; anything else is an `IllegalArgumentException` naming `key` */
   def parseAllocator(key: String, value: String): ObjectAllocatorId =

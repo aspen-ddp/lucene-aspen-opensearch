@@ -89,7 +89,7 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
       aspenConnection = Some(connection)
       connection.start()
     else
-      val unused = AspenNodeSettings.cacheSettingsSet(settings)
+      val unused = AspenNodeSettings.clientOnlySettingsSet(settings)
       if unused.nonEmpty then
         AspenEnginePlugin.log.warn(s"${unused.mkString(", ")} ignored: ${AspenNodeSettings.ClientConfig.getKey} " +
           "is not set, so this node opens no Aspen shards")

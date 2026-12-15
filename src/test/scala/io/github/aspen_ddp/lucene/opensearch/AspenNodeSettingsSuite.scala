@@ -29,7 +29,8 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     assert(AspenNodeSettings.all.forall(_.hasNodeScope))
     assert(AspenNodeSettings.all.map(_.getKey) == Seq("aspen.client.config", "aspen.index.metadata_allocator",
       "aspen.index.content_allocator", "aspen.index.chunk_size", "aspen.cache.memory_size", "aspen.cache.disk_size",
-      "aspen.prewarm.max_bytes", "aspen.prewarm.timeout"))
+      "aspen.prewarm.max_bytes", "aspen.prewarm.timeout", "aspen.node.tier", "aspen.mirror.serve_first",
+      "aspen.mirror.wait_timeout"))
     assert(AspenNodeSettings.ClientConfig.get(Settings.EMPTY) == "")
     assert(AspenNodeSettings.ChunkSize.get(Settings.EMPTY).getBytes == IndexConfig.DefaultChunkSize)
     assert(AspenNodeSettings.CacheMemorySize.get(Settings.EMPTY).getBytes == 256L * 1024 * 1024)
@@ -55,11 +56,40 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     val off = Settings.builder().put("aspen.prewarm.max_bytes", "0b").build()
     assert(!AspenNodeSettings.prewarmOptions(off).enabled)
 
-  test("cacheSettingsSet names the cache and warming settings a node sets, in order"):
-    assert(AspenNodeSettings.cacheSettingsSet(Settings.EMPTY).isEmpty)
+  test("the hot tier settings default to a warm node serving first, waiting 20 minutes"):
+    assert(AspenNodeSettings.NodeTier.get(Settings.EMPTY) == "warm")
+    assert(!AspenNodeSettings.isHot(Settings.EMPTY))
+    assert(AspenNodeSettings.isHot(Settings.builder().put("aspen.node.tier", "hot").build()))
+    assert(AspenNodeSettings.MirrorServeFirst.get(Settings.EMPTY))
+    assert(AspenNodeSettings.MirrorWaitTimeout.get(Settings.EMPTY).minutes == 20L)
+
+  test("a node tier other than hot or warm is refused, naming the key"):
+    val s = Settings.builder().put("aspen.node.tier", "lukewarm").build()
+    val e = intercept[IllegalArgumentException](AspenNodeSettings.NodeTier.get(s))
+    assert(e.getMessage.contains("aspen.node.tier"))
+
+  test("a negative mirror wait is refused"):
+    val s = Settings.builder().put("aspen.mirror.wait_timeout", "-1").build()
+    intercept[IllegalArgumentException](AspenNodeSettings.MirrorWaitTimeout.get(s))
+
+  test("effectiveWait is the wait capped one minute under the recovery activity timeout"):
+    assert(AspenNodeSettings.effectiveWait(Settings.EMPTY) == 20.minutes)
+    val long = Settings.builder().put("aspen.mirror.wait_timeout", "45m").build()
+    assert(AspenNodeSettings.effectiveWait(long) == 29.minutes)
+    val short = Settings.builder().put("indices.recovery.recovery_activity_timeout", "10m").build()
+    assert(AspenNodeSettings.effectiveWait(short) == 9.minutes)
+    val tiny = Settings.builder().put("indices.recovery.recovery_activity_timeout", "30s").build()
+    assert(AspenNodeSettings.effectiveWait(tiny) == Duration.Zero)
+
+  test("clientOnlySettingsSet names the cache, warming and hot tier settings a node sets, in order"):
+    assert(AspenNodeSettings.clientOnlySettingsSet(Settings.EMPTY).isEmpty)
     val s = Settings.builder().put("aspen.prewarm.timeout", "2s").put("aspen.cache.memory_size", "16mb")
       .put("aspen.client.config", "aspen-client.yaml").build()
-    assert(AspenNodeSettings.cacheSettingsSet(s) == Seq("aspen.cache.memory_size", "aspen.prewarm.timeout"))
+    assert(AspenNodeSettings.clientOnlySettingsSet(s) == Seq("aspen.cache.memory_size", "aspen.prewarm.timeout"))
+    val hot = Settings.builder().put("aspen.mirror.wait_timeout", "1m").put("aspen.node.tier", "hot")
+      .put("aspen.mirror.serve_first", false).build()
+    assert(AspenNodeSettings.clientOnlySettingsSet(hot) ==
+      Seq("aspen.node.tier", "aspen.mirror.serve_first", "aspen.mirror.wait_timeout"))
 
   test("indexConfig builds the shard indexes' configuration from the settings"):
     val s = Settings.builder()
