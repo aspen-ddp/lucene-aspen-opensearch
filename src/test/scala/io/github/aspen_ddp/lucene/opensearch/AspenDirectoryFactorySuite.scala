@@ -76,10 +76,8 @@ class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
   /** Runs `body` with the shard path of shard `shard` of index `uuid` over a temp dir, then deletes the dir */
   private def withShardPath[T](uuid: String, shard: Int)(body: ShardPath => T): T =
     val root = Files.createTempDirectory("aspen-shard-path")
-    try
-      val dataPath = Files.createDirectories(root.resolve(uuid).resolve(shard.toString))
-      body(new ShardPath(false, dataPath, dataPath, new ShardId(new Index("aspen-index", uuid), shard)))
-    finally AspenMirrorsSuite.rm(root)
+    try body(AspenMirrorsSuite.shardPath(root, uuid, shard))
+    finally AspenMirrorsSuite.cleanUp(root)
 
   private def closing[T](dirs: Directory*)(body: => T): T =
     try body
@@ -116,13 +114,12 @@ class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
     val u = uuid()
     val f = factory(Some(node))
     val root = Files.createTempDirectory("aspen-shard-path")
-    val dataPath = Files.createDirectories(root.resolve(u).resolve("0"))
-    val path = new ShardPath(false, dataPath, dataPath, new ShardId(new Index("aspen-index", u), 0))
+    val path = AspenMirrorsSuite.shardPath(root, u, 0)
     // Closing blocks on the directories' futures, so it runs off the test's own execution context
     Future.sequence(Seq.fill(2)(blockingly(f.newDirectory(indexSettings(u), path)))).flatMap: dirs =>
       blockingly:
         closing(dirs*):
-          IOUtils.rm(root)
+          AspenMirrorsSuite.cleanUp(root)
           dirs.map(_.asInstanceOf[AspenDirectory].index.id).distinct.size shouldBe 1
 
   atest("newDirectory without a node fails naming aspen.client.config"):
@@ -226,6 +223,19 @@ class AspenDirectoryFactorySuite extends AspenOpenSearchSuite:
           assert(Files.isDirectory(folder))
         AspenMirrors.deleteLeftover(path)
         assert(!Files.exists(folder))
+
+  atest("a hot shard's open deletes the trash a crash left under the node's data path"):
+    val u = uuid()
+    blockingly:
+      withShardPath(u, 0): path =>
+        val trash = AspenMirrors.trash(path.getRootDataPath)
+        Files.write(Files.createDirectories(trash.resolve("crashed")).resolve("file-1"), Array.fill[Byte](16)(1))
+        val dir = factory(Some(hotNode())).newDirectory(indexSettings(u), path)
+        closing(dir):
+          val deadline = System.nanoTime() + 10.seconds.toNanos
+          def left = { val s = Files.list(trash); try s.count() finally s.close() }
+          while left > 0 && System.nanoTime() < deadline do Thread.sleep(50)
+          left shouldBe 0L
 
   atest("localSizeInBytes reports the mirror's localBytes through the store's wrappers, and 0 otherwise"):
     val u = uuid()

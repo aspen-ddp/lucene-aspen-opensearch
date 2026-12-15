@@ -43,10 +43,12 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
 
   private def withShardPath[T](body: ShardPath => T): T =
     val root = Files.createTempDirectory("aspen-mirrors")
-    try
-      val dataPath = Files.createDirectories(root.resolve("uuid").resolve("0"))
-      body(new ShardPath(false, dataPath, dataPath, new ShardId(new Index("aspen-index", "uuid"), 0)))
-    finally AspenMirrorsSuite.rm(root)
+    try body(AspenMirrorsSuite.shardPath(root, "uuid", 0))
+    finally AspenMirrorsSuite.cleanUp(root)
+
+  private def trashEntries(path: ShardPath): Seq[String] =
+    val trash = AspenMirrors.trash(path.getRootDataPath)
+    if Files.exists(trash) then entries(trash) else Seq.empty
 
   private def entries(dir: Path): Seq[String] =
     val s = Files.list(dir)
@@ -80,31 +82,45 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
       .build())
     AspenMirrors.floorBytes(t, fileStore(1000 * GiB)) shouldBe 200 * GiB
 
-  test("deleteLeftover removes a mirror folder with files, at once from the shard's view"):
+  test("the trash folder is aspen-mirror-trash under the node's data path, outside every shard folder"):
+    withShardPath: path =>
+      AspenMirrors.trash(path.getRootDataPath) shouldBe path.getRootDataPath.resolve("aspen-mirror-trash")
+      assert(!AspenMirrors.trash(path.getRootDataPath).startsWith(path.getDataPath.getParent))
+
+  test("deleteLeftover moves a mirror folder with files out of the shard folder at once, then deletes it"):
     withShardPath: path =>
       val folder = AspenMirrors.folder(path)
       val nested = Files.createDirectories(folder.resolve("index-id"))
       Files.write(nested.resolve("file-1"), Array.fill[Byte](1024)(1))
       Files.write(nested.resolve("mirror.lock"), Array.emptyByteArray)
+      Files.createDirectories(path.getDataPath.resolve("index"))
       AspenMirrors.deleteLeftover(path)
-      assert(!Files.exists(folder))
-      // The rest is removed in the background
+      // Nothing of the mirror is left under the shard folder: OpenSearch may delete it at once without a collision
+      entries(path.getDataPath) shouldBe Seq("index")
+      IOUtils.rm(path.getDataPath)
       eventually(timeout(Span(10, Seconds))):
-        entries(path.getDataPath).filter(_.startsWith(AspenMirrors.Folder)) shouldBe empty
+        trashEntries(path) shouldBe empty
 
   test("deleteLeftover tolerates a shard without a mirror folder"):
     withShardPath: path =>
       AspenMirrors.deleteLeftover(path)
       assert(!Files.exists(AspenMirrors.folder(path)))
 
-  test("deleteLeftover removes the trash a crash left behind"):
+  test("sweepTrash deletes the trash a crash left under each data path"):
     withShardPath: path =>
-      val trash = Files.createDirectories(path.getDataPath.resolve(s"${AspenMirrors.Folder}.deleting-crashed"))
-      Files.write(trash.resolve("file-1"), Array.fill[Byte](16)(1))
-      Files.createDirectories(path.getDataPath.resolve("index"))
+      val left = Files.createDirectories(AspenMirrors.trash(path.getRootDataPath).resolve("crashed").resolve("id"))
+      Files.write(left.resolve("file-1"), Array.fill[Byte](16)(1))
+      AspenMirrors.sweepTrash(Seq(path.getRootDataPath, path.getRootDataPath.resolve("no-such-path")))
+      eventually(timeout(Span(10, Seconds))):
+        trashEntries(path) shouldBe empty
+
+  test("deleteLeftover also deletes the trash a crash left"):
+    withShardPath: path =>
+      val left = Files.createDirectories(AspenMirrors.trash(path.getRootDataPath).resolve("crashed"))
+      Files.write(left.resolve("file-1"), Array.fill[Byte](16)(1))
       AspenMirrors.deleteLeftover(path)
       eventually(timeout(Span(10, Seconds))):
-        entries(path.getDataPath) shouldBe Seq("index")
+        trashEntries(path) shouldBe empty
 
   test("a hot shard's mirror: under its folder, never waiting on open, serve-first as set, the watermark's floor"):
     withShardPath: path =>
@@ -117,14 +133,20 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
       AspenMirrors.mirrorOptions(serveFirst = false, t)(path).showBeforeLocal shouldBe false
 
 object AspenMirrorsSuite:
-  /** Removes `root`, retrying while `AspenMirrors` deletes a leftover mirror under it in the background: a file it
-    * deletes first fails `IOUtils.rm`
+  /** Shard `shard` of index `uuid` under `root` laid out as a node's data path: `root/nodes/0/indices/<uuid>/<shard>`,
+    * whose root data path is `root/nodes/0`
     */
-  def rm(root: Path): Unit =
-    def attempt(left: Int): Unit =
-      try IOUtils.rm(root)
-      catch
-        case _: java.io.IOException if left > 0 =>
-          Thread.sleep(100)
-          attempt(left - 1)
-    attempt(50)
+  def shardPath(root: Path, uuid: String, shard: Int): ShardPath =
+    val dataPath = Files.createDirectories(
+      root.resolve("nodes").resolve("0").resolve("indices").resolve(uuid).resolve(shard.toString))
+    new ShardPath(false, dataPath, dataPath, new ShardId(new Index("aspen-index", uuid), shard))
+
+  /** Waits (up to 10 s) for `AspenMirrors`' background deletion of the trash under `root` to finish, then removes
+    * `root`: both deleting the trash at once would collide
+    */
+  def cleanUp(root: Path): Unit =
+    val trash = AspenMirrors.trash(root.resolve("nodes").resolve("0"))
+    val deadline = System.nanoTime() + 10_000_000_000L
+    def empty = !Files.exists(trash) || { val s = Files.list(trash); try s.findAny.isEmpty finally s.close() }
+    while !empty && System.nanoTime() < deadline do Thread.sleep(50)
+    IOUtils.rm(root)

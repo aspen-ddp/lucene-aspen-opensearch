@@ -92,6 +92,8 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
       if AspenNodeSettings.isHot(settings) then
         val thresholds = new DiskThresholdSettings(clusterService.getSettings, clusterService.getClusterSettings)
         nodeMirror = Some(AspenMirrors.mirrorOptions(AspenNodeSettings.MirrorServeFirst.get(settings), thresholds))
+      // Leftover mirrors a crash left in the trash, deleted in the background
+      AspenMirrors.sweepTrash(nodeEnvironment.nodeDataPaths().toSeq)
       given ExecutionContext = aspenContext
       val connection = AspenNodeConnection(
         () => newAspenNode(settings, environment, nodeId).getOrElse(throw new IllegalStateException(

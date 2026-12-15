@@ -27,10 +27,16 @@ object AspenMirrors:
   /** The mirror's folder name under a shard's data path */
   val Folder = "aspen-mirror"
 
-  /** Prefix of a leftover mirror folder renamed for deletion in the background */
-  private val TrashPrefix = s"$Folder.deleting-"
+  /** The folder, under a node's data path (beside `aspen-cache`), that leftover mirrors are moved to before they are
+    * deleted in the background. Outside every shard and index folder, so OpenSearch never deletes it, nor collides
+    * with its deletion
+    */
+  val TrashFolder = "aspen-mirror-trash"
 
   def folder(shardPath: ShardPath): Path = shardPath.getDataPath.resolve(Folder)
+
+  /** The trash folder under `rootDataPath` (a node's data path, `ShardPath.getRootDataPath`) */
+  def trash(rootDataPath: Path): Path = rootDataPath.resolve(TrashFolder)
 
   /** The free bytes the mirror keeps on `fileStore` under the high disk watermark: an absolute watermark as is, a
     * percentage or ratio as that share of the file system's total size (90% used: 10% free); 0, no floor, when the
@@ -114,7 +120,9 @@ object AspenMirrors:
   def inUse(folder: Path): Boolean =
     Option(uses.get(key(folder))).exists(_.exists(_.inUse))
 
-  /** Deletes background trash: one daemon thread, made as needed and dropped when idle */
+  /** Deletes trash in the background: one daemon thread, made as needed and dropped when idle. One thread, so two
+    * sweeps of one trash folder never collide
+    */
   private val trashman = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, new LinkedBlockingQueue[Runnable](), r =>
     val t = new Thread(r, "aspen-mirror-delete")
     t.setDaemon(true)
@@ -122,29 +130,39 @@ object AspenMirrors:
 
   /** Deletes the leftover mirror of a shard that opens without one (a node switched from hot to warm, a closed
     * index), best effort: never while a mirror in its folder is open in this JVM. Runs on the cluster applier thread,
-    * under the shard's `ShardLock` (so no other copy of the shard opens meanwhile), and is cheap there: the folder is
-    * renamed aside in one step, then deleted on a background thread with any trash an earlier crash left. A failure is
-    * logged at debug and left for the next open, or for OpenSearch's removal of the shard folder
+    * under the shard's `ShardLock` (so no other copy of the shard opens meanwhile), and does only one rename there:
+    * the folder moves, atomically on its file system, into the trash folder under the shard's root data path, which
+    * a background thread then empties (`sweepTrash`). A failure is logged at debug and left for the next open, or for
+    * OpenSearch's removal of the shard folder
     */
   def deleteLeftover(shardPath: ShardPath): Unit =
     val leftover = folder(shardPath)
+    val bin = trash(shardPath.getRootDataPath)
     try
       if inUse(leftover) then
         log.debug(s"Keeping $leftover: its mirror is open on this node")
       else if Files.exists(leftover) then
-        Files.move(leftover, leftover.resolveSibling(s"$TrashPrefix${UUID.randomUUID()}"),
+        Files.createDirectories(bin)
+        val id = shardPath.getShardId
+        Files.move(leftover, bin.resolve(s"${id.getIndex.getUUID}-${id.id}-${UUID.randomUUID()}"),
           StandardCopyOption.ATOMIC_MOVE)
         log.info(s"Deleting the leftover Aspen mirror $leftover: this shard opens without a mirror")
     catch case NonFatal(e) => log.debug(s"Could not delete the leftover Aspen mirror $leftover", e)
-    try trashman.execute(() => deleteTrash(shardPath.getDataPath))
-    catch case NonFatal(e) => log.debug(s"Could not schedule the deletion of mirror trash under $leftover", e)
+    sweepTrash(Seq(shardPath.getRootDataPath))
 
-  private def deleteTrash(dataPath: Path): Unit =
+  /** Empties the trash folders under `rootDataPaths` in the background, best effort: what a crash left there, and
+    * what `deleteLeftover` moves there. Run at node start, and at each shard's open
+    */
+  def sweepTrash(rootDataPaths: Seq[Path]): Unit =
+    try trashman.execute(() => rootDataPaths.foreach(p => deleteTrash(trash(p))))
+    catch case NonFatal(e) => log.debug(s"Could not schedule the deletion of Aspen mirror trash", e)
+
+  private def deleteTrash(bin: Path): Unit =
     try
-      if Files.isDirectory(dataPath) then
-        val listing = Files.list(dataPath)
-        val trash =
-          try listing.iterator.asScala.filter(_.getFileName.toString.startsWith(TrashPrefix)).toList
+      if Files.isDirectory(bin) then
+        val listing = Files.list(bin)
+        val entries =
+          try listing.iterator.asScala.toList
           finally listing.close()
-        trash.foreach(t => IOUtils.rm(t))
-    catch case NonFatal(e) => log.debug(s"Could not delete mirror trash under $dataPath", e)
+        entries.foreach(e => IOUtils.rm(e))
+    catch case NonFatal(e) => log.debug(s"Could not delete Aspen mirror trash under $bin", e)
