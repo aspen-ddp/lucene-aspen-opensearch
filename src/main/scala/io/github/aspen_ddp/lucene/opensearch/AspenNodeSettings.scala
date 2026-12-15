@@ -111,9 +111,14 @@ object AspenNodeSettings:
     * `indices.recovery.recovery_activity_timeout` (which fails a recovery idle that long), and at least 0
     */
   def effectiveWait(settings: Settings): FiniteDuration =
-    val wait = MirrorWaitTimeout.get(settings).millis
-    val cap = RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING.get(settings).millis - 60000L
-    math.max(0L, math.min(wait, cap)).millis
+    effectiveWait(MirrorWaitTimeout.get(settings),
+      RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING.get(settings))
+
+  /** As `effectiveWait(settings)`, from `aspen.mirror.wait_timeout` and the current
+    * `indices.recovery.recovery_activity_timeout` (a dynamic setting)
+    */
+  def effectiveWait(waitTimeout: TimeValue, activityTimeout: TimeValue): FiniteDuration =
+    math.max(0L, math.min(waitTimeout.millis, activityTimeout.millis - 60000L)).millis
 
   /** The warming limits of the node's shard directories; the extensions are lucene-aspen's default list */
   def prewarmOptions(settings: Settings): PrewarmOptions =

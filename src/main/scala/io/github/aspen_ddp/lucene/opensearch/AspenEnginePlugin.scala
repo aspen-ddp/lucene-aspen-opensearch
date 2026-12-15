@@ -9,7 +9,9 @@ import org.opensearch.monitor.jvm.JvmInfo
 import org.opensearch.cluster.metadata.{IndexMetadata, IndexNameExpressionResolver, Metadata}
 import org.opensearch.cluster.routing.allocation.DiskThresholdSettings
 import org.opensearch.cluster.service.ClusterService
-import org.opensearch.common.settings.{Setting, Settings}
+import org.opensearch.common.settings.{ClusterSettings, Setting, Settings}
+import org.opensearch.common.unit.TimeValue
+import org.opensearch.indices.recovery.RecoverySettings
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry
 import org.opensearch.core.ParseField
 import org.opensearch.core.xcontent.{NamedXContentRegistry, XContentParser}
@@ -26,7 +28,7 @@ import org.opensearch.transport.client.Client
 import org.opensearch.watcher.ResourceWatcherService
 
 import java.util.concurrent.{Executors, ThreadFactory}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import java.util.function.Supplier
 import java.util.{Collections, Optional}
 import scala.concurrent.ExecutionContext
@@ -56,6 +58,11 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
     */
   @volatile private var nodeMirror: Option[ShardPath => MirrorOptions] = None
 
+  /** On a hot node with `aspen.mirror.serve_first: false`, the current wait of a recovering copy for its local mirror
+    * (`AspenServeFirstWait`), set once by `createComponents`; `None` otherwise
+    */
+  @volatile private var serveFirstWait: Option[() => FiniteDuration] = None
+
   /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
   private lazy val aspenPool = Executors.newCachedThreadPool(AspenEnginePlugin.daemonThreads("aspen-node"))
 
@@ -69,7 +76,8 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
   /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup),
     * builds the node's block cache (`AspenNodeCache`: a memory size over the JVM's direct memory limit, or a disk tier
     * that cannot be opened, fails startup), on a hot node its shards' mirror policy (whose free-space floor follows the
-    * cluster's high disk watermark, through a `DiskThresholdSettings` that tracks its dynamic updates) and starts
+    * cluster's high disk watermark, through a `DiskThresholdSettings` that tracks its dynamic updates) and, with
+    * `aspen.mirror.serve_first: false`, the wait of its recovering copies (`AspenServeFirstWait`), and starts
     * connecting to Aspen in the background: an unreachable Aspen system fails only Aspen shards, until it is
     * reachable. On a node without `aspen.client.config` the cache, warming and hot tier settings have no effect, and a
     * warning names those set
@@ -92,6 +100,8 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
       if AspenNodeSettings.isHot(settings) then
         val thresholds = new DiskThresholdSettings(clusterService.getSettings, clusterService.getClusterSettings)
         nodeMirror = Some(AspenMirrors.mirrorOptions(AspenNodeSettings.MirrorServeFirst.get(settings), thresholds))
+        if !AspenNodeSettings.MirrorServeFirst.get(settings) then
+          serveFirstWait = Some(AspenEnginePlugin.serveFirstWait(settings, clusterService.getClusterSettings))
       // Leftover mirrors a crash left in the trash, deleted in the background
       AspenMirrors.sweepTrash(nodeEnvironment.nodeDataPaths().toSeq)
       given ExecutionContext = aspenContext
@@ -211,13 +221,16 @@ class AspenEnginePlugin extends Plugin with EnginePlugin with IndexStorePlugin:
   /** Refuses a shrink, split or clone target: `index.resize.source.uuid` is added to the new index's settings after the
     * request's settings are validated, so no setting validator sees it, but `MetadataCreateIndexService` creates a
     * temporary `IndexService` from the final settings (through `IndicesService`, which calls this) before it publishes
-    * the index, so throwing here fails the resize request
+    * the index, so throwing here fails the resize request. On a hot node with serve-first off, adds an Aspen index's
+    * `AspenServeFirstWait`
     */
   override def onIndexModule(indexModule: IndexModule): Unit =
     val settings = indexModule.getSettings
     AspenStoreSettings.check(settings)
     if AspenEnginePlugin.Enabled.get(settings) && IndexMetadata.INDEX_RESIZE_SOURCE_UUID.get(settings).nonEmpty then
       throw new IllegalArgumentException(AspenEnginePlugin.ResizeMessage)
+    if AspenEnginePlugin.Enabled.get(settings) then
+      serveFirstWait.foreach(wait => indexModule.addIndexEventListener(new AspenServeFirstWait(wait)))
 
   /** The engine factory of Aspen indices; any other index keeps the default */
   override def getEngineFactory(indexSettings: IndexSettings): Optional[EngineFactory] =
@@ -237,6 +250,18 @@ object AspenEnginePlugin:
 
   /** Logs a failure no callback of the plugin's pool handled */
   private def reportFailure(e: Throwable): Unit = log.warn("Uncaught failure in the Aspen plugin's thread pool", e)
+
+  /** The wait of serve-first off (`AspenNodeSettings.effectiveWait`): `aspen.mirror.wait_timeout` from the node's
+    * `settings` (static), capped under the current `indices.recovery.recovery_activity_timeout`, which is dynamic: it
+    * is tracked through `clusterSettings` as `RecoverySettings` tracks it, so the wait follows the value the recovery
+    * monitor applies
+    */
+  private def serveFirstWait(settings: Settings, clusterSettings: ClusterSettings): () => FiniteDuration =
+    val waitTimeout = AspenNodeSettings.MirrorWaitTimeout.get(settings)
+    val activity = new AtomicReference(RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING.get(settings))
+    clusterSettings.addSettingsUpdateConsumer(RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING,
+      (v: TimeValue) => activity.set(v))
+    () => AspenNodeSettings.effectiveWait(waitTimeout, activity.get)
 
   /** Daemon threads, so the node's Aspen work never holds the JVM up */
   private def daemonThreads(prefix: String): ThreadFactory = new ThreadFactory:

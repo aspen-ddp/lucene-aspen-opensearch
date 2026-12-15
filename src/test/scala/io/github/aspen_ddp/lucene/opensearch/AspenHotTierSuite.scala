@@ -10,6 +10,8 @@ import org.opensearch.common.Priority
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.unit.TimeValue
 import org.opensearch.indices.IndicesService
+import org.opensearch.test.MockLogAppender
+import org.apache.logging.log4j.{Level, LogManager}
 
 import java.io.IOException
 import java.nio.file.{Files, Path}
@@ -39,17 +41,42 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
 
   private val Docs = 200
 
-  /** Node `i`'s tier settings; `tier(i)` gives its `aspen.node.tier` (by default its place: hot or warm) */
-  private def tierSettings(tier: Int => String = i => if Hot.contains(i) then "hot" else "warm")(i: Int): Settings =
-    Settings.builder()
+  /** Node `i`'s tier settings; `tier(i)` gives its `aspen.node.tier` (by default its place: hot or warm), and a hot
+    * node also gets `hot`
+    */
+  private def tierSettings(tier: Int => String = i => if Hot.contains(i) then "hot" else "warm",
+                           hot: Settings = Settings.EMPTY)(i: Int): Settings =
+    val b = Settings.builder()
       .put(AspenNodeSettings.NodeTier.getKey, tier(i))
       .put("node.attr.temp", if Hot.contains(i) then "hot" else "warm")
-      .build()
+    if tier(i) == "hot" then b.put(hot)
+    b.build()
 
   private def withTiers[T](tier: Int => String = i => if Hot.contains(i) then "hot" else "warm",
-                           plugins: Seq[Class[? <: org.opensearch.plugins.Plugin]] = Seq.empty)
+                           plugins: Seq[Class[? <: org.opensearch.plugins.Plugin]] = Seq.empty,
+                           hot: Settings = Settings.EMPTY, settings: Settings = Settings.EMPTY)
                           (body: TestCluster => T) =
-    withCluster(3, hotOptions, nodeSettings = tierSettings(tier), plugins = plugins)(body)
+    withCluster(3, hotOptions, settings = settings, nodeSettings = tierSettings(tier, hot), plugins = plugins)(body)
+
+  /** Hot node settings with serve-first off, waiting at most `wait` */
+  private def serveFirstOff(wait: FiniteDuration = 20.minutes): Settings =
+    Settings.builder()
+      .put(AspenNodeSettings.MirrorServeFirst.getKey, false)
+      .put(AspenNodeSettings.MirrorWaitTimeout.getKey, s"${wait.toMillis}ms")
+      .build()
+
+  /** Captures the warnings of `AspenServeFirstWait` while `body` runs */
+  private def capturingWarnings[T](body: MockLogAppender => T): T =
+    val appender = MockLogAppender.createForLoggers(LogManager.getLogger(classOf[AspenServeFirstWait]))
+    try body(appender)
+    finally appender.close()
+
+  /** Expects a warning that `index`'s shard serves before it is local, for `reason` */
+  private def expectServedWarning(appender: MockLogAppender, cluster: TestCluster, index: String,
+                                  reason: String): Unit =
+    appender.addExpectation(new MockLogAppender.PatternSeenEventExpectation(s"$index served at the $reason",
+      classOf[AspenServeFirstWait].getName, Level.WARN,
+      s".*\\[$index\\]\\[0\\].*serves before it is local.*$reason.*bytes.*"))
 
   /** One shard, no replica, placed on the nodes whose `temp` attribute is `temp`. The shard waits for its node when
     * that node is down (AspenLostPrimarySuite), so a restarted node gets it back
@@ -135,10 +162,10 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
         fail(s"$what did not happen within $timeout")
       Thread.sleep(50)
 
-  /** Holds the downloads of the files `ids`, after letting the first `pass` of them through, until `release`: each
-    * held download fails (see the class comment), counted in `held`
+  /** Holds the downloads of the files `ids` (a set, or any test of a file id), after letting the first `pass` of them
+    * through, until `release`: each held download fails (see the class comment), counted in `held`
     */
-  private final class DownloadHold(ids: Set[UUID], pass: Int = 0):
+  private final class DownloadHold(ids: UUID => Boolean, pass: Int = 0):
     val held = new AtomicInteger
     private val passed = new AtomicInteger
     @volatile private var holding = true
@@ -146,12 +173,12 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
     def release(): Unit = holding = false
 
     LocalMirror.beforeAnyFile = id =>
-      if holding && ids.contains(id) && passed.incrementAndGet() > pass then
+      if holding && ids(id) && passed.incrementAndGet() > pass then
         held.incrementAndGet()
         throw new IOException(s"test: the download of $id is held")
 
   /** Runs `body` with downloads of `ids` held, and lifts the hook whatever happens */
-  private def holdingDownloads[T](ids: Set[UUID], pass: Int = 0)(body: DownloadHold => T): T =
+  private def holdingDownloads[T](ids: UUID => Boolean, pass: Int = 0)(body: DownloadHold => T): T =
     val hold = new DownloadHold(ids, pass)
     try body(hold)
     finally
@@ -313,3 +340,127 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
         Option(info.getShardSize(routing)).map(_.longValue).getOrElse(fail(s"no size for $routing"))
       size("hot") should be > 0L
       size("warm") shouldBe 0L
+
+  /** `index`'s primary routing entry */
+  private def primaryRouting(cluster: TestCluster, index: String) =
+    cluster.state.routingTable.index(index).shard(0).primaryShard
+
+  atest("serve-first off: a relocation to a hot node hands off only once the copy is local"):
+    // The prepare-translog request of a recovery times out after this (1 minute by default): a wait there would fail
+    // the recovery. The wait comes before the recovery contacts its source, so it holds past this
+    val retry = Settings.builder().put("indices.recovery.internal_action_retry_timeout", "1s").build()
+    withTiers(hot = serveFirstOff(), settings = retry): cluster =>
+      create(cluster, "moving", "warm")
+      val ids = fileIds(cluster, Warm, "moving")
+      holdingDownloads(ids): hold =>
+        cluster.client().admin().indices().prepareUpdateSettings("moving")
+          .setSettings(Settings.builder().put("index.routing.allocation.require.temp", "hot")).get()
+        eventually(30.seconds, "the shard relocating to a hot node")(primaryRouting(cluster, "moving").relocating())
+        val relocation = primaryRouting(cluster, "moving").allocationId.getRelocationId
+        eventually(30.seconds, "a download of the moved shard reaching the hold")(hold.held.get > 0)
+        // Still relocating, to the same target, and searchable on its source, while the download is held
+        val until = 4.seconds.fromNow
+        while until.hasTimeLeft() do
+          val routing = primaryRouting(cluster, "moving")
+          withClue(s"$routing: "):
+            routing.relocating() shouldBe true
+            routing.currentNodeId shouldBe cluster.nodeId(Warm)
+            routing.allocationId.getRelocationId shouldBe relocation
+          Thread.sleep(100)
+        count(cluster, "moving") shouldBe Docs
+        hold.release()
+        // The held downloads are retried after their back-off, then the hand-off completes: to the same target, so its
+        // recovery never failed
+        settle(cluster, "moving")
+        val hot = cluster.nodeOf("moving", 0)
+        Hot should contain(hot)
+        primaryRouting(cluster, "moving").allocationId.getId shouldBe relocation
+        directory(cluster, hot, "moving").waitUntilLocal(1.second) shouldBe true
+        count(cluster, "moving") shouldBe Docs
+
+  atest("serve-first off: at the time limit the copy serves anyway, with a warning"):
+    withTiers(hot = serveFirstOff(2.seconds)): cluster =>
+      create(cluster, "limited", "hot")
+      val primary = cluster.nodeOf("limited", 0)
+      directory(cluster, primary, "limited").waitUntilLocal(60.seconds) shouldBe true
+      val ids = fileIds(cluster, primary, "limited")
+      capturingWarnings: appender =>
+        expectServedWarning(appender, cluster, "limited", "time limit")
+        holdingDownloads(ids): hold =>
+          // A new replica, on the other hot node
+          cluster.client().admin().indices().prepareUpdateSettings("limited")
+            .setSettings(Settings.builder().put("index.number_of_replicas", 1)).get()
+          cluster.waitForGreen("limited", 30.seconds)
+          hold.held.get should be > 0
+          val replica = Hot.find(_ != primary).get
+          directory(cluster, replica, "limited").waitUntilLocal(200.millis) shouldBe false
+          count(cluster, "limited") shouldBe Docs
+          appender.assertAllExpectationsMatched()
+          succeed
+
+  atest("serve-first off: the wait follows a dynamic update of the recovery activity timeout"):
+    withTiers(hot = serveFirstOff()): cluster =>
+      create(cluster, "capped", "hot")
+      val primary = cluster.nodeOf("capped", 0)
+      directory(cluster, primary, "capped").waitUntilLocal(60.seconds) shouldBe true
+      val ids = fileIds(cluster, primary, "capped")
+      // A minute and two seconds: the wait is capped at two seconds, not the 20 minutes of the node settings
+      cluster.client().admin().cluster().prepareUpdateSettings()
+        .setPersistentSettings(Settings.builder().put("indices.recovery.recovery_activity_timeout", "62s")).get()
+      capturingWarnings: appender =>
+        expectServedWarning(appender, cluster, "capped", "time limit")
+        holdingDownloads(ids): hold =>
+          cluster.client().admin().indices().prepareUpdateSettings("capped")
+            .setSettings(Settings.builder().put("index.number_of_replicas", 1)).get()
+          cluster.waitForGreen("capped", 30.seconds)
+          hold.held.get should be > 0
+          count(cluster, "capped") shouldBe Docs
+          appender.assertAllExpectationsMatched()
+          succeed
+
+  atest("serve-first off never delays a promotion"):
+    // A replica that served at its 1 s limit, its downloads still held, is promoted when its primary's node crashes.
+    // (A replica that is local when the primary flushes a commit whose download is then held is not promoted: with
+    // serve-first off its writer opens the older commit it shows. See Task 12's report)
+    withTiers(hot = serveFirstOff(1.second)): cluster =>
+      // The primary on a hot node that is not the cluster manager, so the cluster keeps one through the crash
+      val primary = Hot.find(_ != cluster.clusterManager).get
+      val replica = Hot.find(_ != primary).get
+      cluster.client().admin().indices().prepareCreate("promoted").setSettings(Settings.builder()
+        .put(aspenIndex("hot")).put("index.routing.allocation.require._name", cluster.nodeName(primary))).get()
+      cluster.waitForGreen("promoted")
+      val bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.WAIT_UNTIL)
+      for i <- 0 until Docs do
+        bulk.add(new IndexRequest("promoted").id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+      bulk.get().hasFailures shouldBe false
+      cluster.client().admin().indices().prepareFlush("promoted").setForce(true).setWaitIfOngoing(true).get()
+      directory(cluster, primary, "promoted").waitUntilLocal(60.seconds) shouldBe true
+      val ids = fileIds(cluster, primary, "promoted")
+      holdingDownloads(ids): hold =>
+        cluster.client().admin().indices().prepareUpdateSettings("promoted").setSettings(Settings.builder()
+          .putNull("index.routing.allocation.require._name").put("index.number_of_replicas", 1)).get()
+        cluster.waitForGreen("promoted", 30.seconds)
+        directory(cluster, replica, "promoted").waitUntilLocal(200.millis) shouldBe false
+        val crashed = System.nanoTime()
+        cluster.crashNode(primary)
+        val manager = cluster.clusterManager
+        val deadline = 15.seconds.fromNow
+        var written = false
+        while !written do
+          written =
+            try
+              cluster.client(manager).prepareIndex("promoted").setId("after").setSource(Map[String, Any]("n" -> -1)
+                .asJava).setTimeout(TimeValue.timeValueSeconds(5)).get()
+              true
+            catch
+              case e: Exception if deadline.hasTimeLeft() =>
+                Thread.sleep(100)
+                false
+        val took = (System.nanoTime() - crashed).nanos
+        info(s"promoted and written ${took.toMillis} ms after the crash began")
+        took should be < 20.seconds
+        cluster.nodeOf("promoted", 0) shouldBe replica
+        hold.held.get should be > 0
+        directory(cluster, replica, "promoted").waitUntilLocal(200.millis) shouldBe false
+        cluster.client(manager).admin().indices().prepareRefresh("promoted").get()
+        count(cluster, "promoted") shouldBe Docs + 1
