@@ -92,7 +92,9 @@ never serves until it is fully local":
 - **Serve, not fail, at the limit.** Past the wait, or once the high disk watermark holds the download back, the copy
   serves anyway, reading the rest from Aspen as a warm copy does, and logs a warning naming the shard and how much is
   still remote. Failing the recovery would be retried, meet the same download and disk, and leave the shard
-  unassigned (a new replica leaves the index yellow). Remote reads are always correct.
+  unassigned (a new replica leaves the index yellow). Remote reads are always correct. Likewise, while the watermark
+  holds a serving hot replica's downloads back, it shows each refresh at once, reading remotely, rather than staying
+  on an old point.
 - **Never on promotion or a primary's recovery.** A promoted replica, a primary recovering after a restart and a lost
   primary allocated elsewhere never wait: until they finish the shard takes no writes (a promotion) or serves nothing (a
   primary's recovery), so a wait would turn a failover of seconds into an outage. Only new replicas and relocation

@@ -96,7 +96,9 @@ object AspenNodeSettings:
     *    does, and logs one warning naming the shard, about how many bytes are still remote, and why. Failing the
     *    recovery instead would be retried `index.allocation.max_retries` times, each retry meeting the same download
     *    and disk, then leave the shard unassigned until `_cluster/reroute?retry_failed`: a new replica would leave
-    *    the index yellow. Remote reads are always correct, so serving is the safer failure.
+    *    the index yellow. Remote reads are always correct, so serving is the safer failure. Likewise, while the
+    *    floor holds a serving hot replica's downloads back, it shows each refresh at once, reading remotely, rather
+    *    than staying on an old point.
     *  - ''Never on promotion or a primary's recovery.'' A promoted replica, a primary recovering after a restart and a
     *    lost primary allocated on another node never wait, whatever the setting: until a promotion finishes the shard
     *    takes no writes, and until a primary's recovery finishes it serves nothing (it is red), so a wait of up to 20

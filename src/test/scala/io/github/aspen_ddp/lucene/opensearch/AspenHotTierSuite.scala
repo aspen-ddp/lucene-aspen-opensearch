@@ -520,3 +520,56 @@ class AspenHotTierSuite extends AspenOpenSearchSuite:
         val expected = (0 until Docs + 50).map(_.toString).toSet + "after"
         hits.getHits.map(_.getId).toSet shouldBe expected
         hits.getTotalHits.value() shouldBe expected.size
+
+  atest("serve-first off: a hot replica whose downloads the free-space floor holds keeps showing new writes"):
+    // The floor is the high disk watermark: an absolute one larger than any disk holds every download back. The flood
+    // stage stays at one byte, so no index is made read-only
+    def thresholds(enabled: Boolean): Settings =
+      Settings.builder()
+        .put("cluster.routing.allocation.disk.threshold_enabled", enabled)
+        .put("cluster.routing.allocation.disk.watermark.low", "1000tb")
+        .put("cluster.routing.allocation.disk.watermark.high", "1000tb")
+        .put("cluster.routing.allocation.disk.watermark.flood_stage", "1b")
+        .build()
+    withTiers(hot = serveFirstOff()): cluster =>
+      create(cluster, "floored", "hot")
+      val primary = cluster.nodeOf("floored", 0)
+      val replica = Hot.find(_ != primary).get
+      cluster.client().admin().indices().prepareUpdateSettings("floored")
+        .setSettings(Settings.builder().put("index.number_of_replicas", 1)).get()
+      cluster.waitForGreen("floored", 30.seconds)
+      val replicaDir = directory(cluster, replica, "floored")
+      replicaDir.waitUntilLocal(60.seconds) shouldBe true
+      cluster.client().admin().cluster().prepareUpdateSettings().setPersistentSettings(thresholds(true)).get()
+
+      def countOnReplica: Long =
+        cluster.client().prepareSearch("floored").setSize(0).setTrackTotalHits(true)
+          .setPreference(s"_only_nodes:${cluster.nodeId(replica)}").get().getHits.getTotalHits.value()
+      def write(from: Int, until: Int, flush: Boolean): Unit =
+        val bulk = cluster.client().prepareBulk()
+        for i <- from until until do
+          bulk.add(new IndexRequest("floored").id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+        val response = bulk.get()
+        withClue(response.buildFailureMessage()):
+          response.hasFailures shouldBe false
+        if flush then
+          cluster.client().admin().indices().prepareFlush("floored").setForce(true).setWaitIfOngoing(true).get()
+      def shows(expected: Long): Unit =
+        eventually(30.seconds, s"the replica showing $expected documents"):
+          cluster.client().admin().indices().prepareRefresh("floored").get()
+          countOnReplica == expected
+
+      // An NRT point, then a commit: each is shown at a refresh, read remotely while the floor holds its download
+      write(Docs, Docs + 50, flush = false)
+      shows(Docs + 50)
+      write(Docs + 50, Docs + 100, flush = true)
+      shows(Docs + 100)
+      eventually(30.seconds, "the floor holding the replica's downloads")(replicaDir.localMirror.get.heldByFloor)
+      replicaDir.waitUntilLocal(200.millis) shouldBe false
+      // Once the floor is lifted the copy becomes local: a listing of the directory retries the held download after
+      // its back-off (with no new write, nothing else here lists the replica's directory)
+      cluster.client().admin().cluster().prepareUpdateSettings().setPersistentSettings(thresholds(false)).get()
+      eventually(90.seconds, "the replica's copy becoming local"):
+        replicaDir.listAll()
+        replicaDir.waitUntilLocal(1.second)
+      countOnReplica shouldBe Docs + 100

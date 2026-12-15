@@ -1066,7 +1066,10 @@ problem is behind it. Specified in `docs/superpowers/specs/2026-12-14-hot-tier-d
     (not downloaded first), so the free-space floor never fails an open.
   - `showBeforeLocal = true`: a refresh of the file table shows a newer commit at once and starts its download, and
     `AspenNrtReaderManager` shows a winning checkpoint at once. With it false, commits and checkpoints are shown only
-    once local, and a shown commit that is not local (from the open) moves to a newer one at once.
+    once local, and a shown commit that is not local (from the open) moves to a newer one at once. Whatever it says,
+    while the free-space floor holds a download back a refresh shows the newest commit or checkpoint at once, read
+    remotely: the floor makes reads remote, never stale. `AspenNrtReaderManager`'s constructor never waits for a
+    download: it shows the newest point at once, downloading it in the background.
   - Inputs that switch: an input opened remotely for a file still downloading switches to the local file once it is
     downloaded, the master input and every clone and slice at its own position, without the caller doing anything;
     readers already open move to local files file by file, without reopening.
@@ -1115,7 +1118,11 @@ problem is behind it. Specified in `docs/superpowers/specs/2026-12-14-hot-tier-d
   a refresh's new files on a hot replica are served cold from Aspen until local.
 - **Serve-first off (implemented).** With `aspen.mirror.serve_first: false`, mirrors show only commits and checkpoints
   that are local (`showBeforeLocal = false`), so a hot replica shows a refresh only once its new files are downloaded,
-  and a new hot copy waits for its local copy before it serves:
+  and a new hot copy waits for its local copy before it serves. While the free-space floor holds downloads back, a hot
+  replica shows each refresh at once anyway, reading its new files remotely (lucene-aspen's floor rule above): waiting
+  for files the floor keeps from downloading would serve an old point for as long as the disk stays near the
+  watermark. The floor holding back a replica's downloads is logged at info once, then at debug until a download
+  succeeds, not at every refresh.
   - The wait is `AspenServeFirstWait`, an `IndexEventListener` that `onIndexModule` adds to every Aspen index on a hot
     node with serve-first off. Its `beforeIndexShardRecovery` runs on the target's `generic` thread before the recovery
     contacts its source (never the applier or a transport thread). It waits only for a peer recovery target of a
@@ -1125,7 +1132,8 @@ problem is behind it. Specified in `docs/superpowers/specs/2026-12-14-hot-tier-d
   - Not in the engine factory, where it was first put: there the target opens its engine while its source waits for
     the answer to its prepare-translog request, which times out after `indices.recovery.internal_action_retry_timeout`
     (1 minute by default) and fails the recovery. Before the source is contacted only the recovery activity timeout
-    applies.
+    applies. The replica engine built there does not wait either: its `AspenNrtReaderManager` shows the newest point
+    at once, reading remotely what is not local, and downloads it in the background.
   - The wait is at most `min(aspen.mirror.wait_timeout, indices.recovery.recovery_activity_timeout - 1 minute)`, and
     at least 0 (`AspenNodeSettings.effectiveWait`): the activity timeout (30 minutes by default) fails a recovery that
     shows no activity that long. It is dynamic, so the plugin tracks its current value and reads it at each wait.
@@ -1157,11 +1165,12 @@ mean that, for three reasons:
   raises the cap.
 - **Serve, not fail, at the limit.** Past the wait, or while the disk floor holds the download back, the copy serves
   anyway, reading what is not local from Aspen as every warm copy does, and logs a warning naming the shard and how
-  much is still remote. Failing the recovery instead would make OpenSearch retry the allocation up to
-  `index.allocation.max_retries` times, each retry on a hot node meeting the same download and the same disk, then leave
-  the shard unassigned until `_cluster/reroute?retry_failed`: a stuck relocation stays on its source (harmless), but a
-  new replica leaves the index yellow, with less search capacity and slower failover. Remote reads are always correct,
-  so serving is the safer failure.
+  much is still remote. Later, while the floor holds its downloads back, a serving hot replica shows each refresh at
+  once, read remotely, rather than staying on an old point. Failing the recovery instead would make OpenSearch retry
+  the allocation up to `index.allocation.max_retries` times, each retry on a hot node meeting the same download and
+  the same disk, then leave the shard unassigned until `_cluster/reroute?retry_failed`: a stuck relocation stays on
+  its source (harmless), but a new replica leaves the index yellow, with less search capacity and slower failover.
+  Remote reads are always correct, so serving is the safer failure.
 - **Never on promotion or a primary's recovery.** A promoted replica, a primary recovering after a restart and a lost
   primary allocated on another node never wait, whatever the setting: until they finish, the shard takes no writes
   (promotion) or serves nothing (a primary's recovery: the shard is red), so a wait of up to 20 minutes would turn a
@@ -1205,8 +1214,10 @@ mean that, for three reasons:
   restarted hot node reuses its files; a node restarted from hot to warm deletes its leftover mirror; the cluster info
   records a mirrored shard's local size; with serve-first off, a relocation to a hot node hands off only once the copy
   is local, the copy serves at the time limit with a warning, the wait follows a dynamic update of the recovery
-  activity timeout, a promotion is never delayed, and a replica promoted while the newest commit's download is held
-  keeps every acknowledged write. `AspenDirectoryFactorySuite` covers the open on a hot node returning while its
+  activity timeout, a promotion is never delayed, a replica promoted while the newest commit's download is held
+  keeps every acknowledged write, and a hot replica whose downloads the free-space floor holds back (an absolute high
+  watermark larger than the disk) keeps showing new writes, an NRT point and a commit, then becomes local once the
+  floor is lifted. `AspenDirectoryFactorySuite` covers the open on a hot node returning while its
   download is held back, a warm node's and a closed index's leftover mirror moved out, a folder never moved while its
   mirror is open, the trash swept at a shard's open, and `localSizeInBytes` through the store's wrappers;
   `AspenMirrorsSuite` the folders, the floor from each form of watermark (and its dynamic update), and the trash;
@@ -1215,7 +1226,8 @@ mean that, for three reasons:
 - **Known limitations.**
   - A tier move downloads the whole shard once per hot copy, and reads it from Aspen; a hot node needs local disk for
     the full size of its shards.
-  - Under serve-first off a hot replica lags further: it shows a refresh only once the refresh's new files are local.
+  - Under serve-first off a hot replica lags further: it shows a refresh only once the refresh's new files are local
+    (while the floor holds downloads back, at once, read remotely).
     Under serve-first, a refresh's new files on a hot replica are read cold from Aspen until they arrive (not warmed).
   - The decider admits a warm-to-hot move without counting its download (Local size above).
   - The mirror of a shard that moved while its node was down lingers until `IndicesStore` removes it.
