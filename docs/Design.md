@@ -683,7 +683,9 @@ without copying (see "Copy-free replicas, promotion and relocation"). See
   primary. Tests therefore bound only what the design promises: replicas within two refresh intervals of the
   primary's refresh, measured from it, while the primary's own refresh gets a wide limit
   (`AspenOpenSearchSuite.PrimaryRefreshLimit`); a successful `obtainLock` within `lockWait` plus one attempt
-  (`obtainLockLimit`); and leases no shorter than 3 s, as renewals have stalled for 1.5 s.
+  (`obtainLockLimit`); and leases no shorter than 3 s, as renewals have stalled for 1.5 s (10 s in
+  `AspenPrimaryEngineSuite`, whose engines' leases have lapsed at 3 s). A primary moved under continuous indexing gets
+  90 s to settle, and the writes meeting its hand-off 90 s each, as it has taken 35 s in the full run.
 - **Runtime permissions (implemented).** OpenSearch 3.x runs on JDK 21 or later and no longer uses Java's security
   manager (deprecated for removal, and gone from JDK 24); in its place the distribution starts with OpenSearch's Java
   agent (`-javaagent:agent/opensearch-agent.jar` in `jvm.options`,

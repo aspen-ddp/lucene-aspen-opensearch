@@ -126,7 +126,9 @@ class AspenRelocationSuite extends AspenOpenSearchSuite:
     failed
 
   /** Writer threads indexing one document per request into `Index` through the running nodes in turn; each acknowledged
-    * id is recorded. A request that fails is recorded and not retried
+    * id is recorded. A request that fails is recorded and not retried. Each request may take 90 s: a request that
+    * meets a primary's hand-off is retried by OpenSearch until the hand-off ends, which has taken over 30 s under the
+    * full run's load
     */
   private final class Writers(cluster: TestCluster, via: Seq[Int], threads: Int = 4):
     val acked = ConcurrentLinkedQueue[String]()
@@ -140,7 +142,7 @@ class AspenRelocationSuite extends AspenOpenSearchSuite:
           val id = s"w$n"
           try
             cluster.client(via(n % via.size)).prepareIndex(Index).setId(id)
-              .setSource(Map[String, Any]("n" -> n).asJava).setTimeout(TimeValue.timeValueSeconds(30)).get()
+              .setSource(Map[String, Any]("n" -> n).asJava).setTimeout(TimeValue.timeValueSeconds(90)).get()
             acked.add(id)
           catch case e: Exception => failures.add(s"$id: $e")
       , s"relocation-writer-$t")
@@ -155,7 +157,7 @@ class AspenRelocationSuite extends AspenOpenSearchSuite:
 
     def stopAll(): Unit =
       stop.set(true)
-      workers.foreach(_.join(60000))
+      workers.foreach(_.join(120000))
 
   /** One shard, one replica, on three nodes: the node holding neither copy */
   private def freeNode(cluster: TestCluster): Int =
@@ -185,8 +187,10 @@ class AspenRelocationSuite extends AspenOpenSearchSuite:
         val started = System.nanoTime()
         cluster.client().admin().cluster().prepareReroute()
           .add(new MoveAllocationCommand(Index, 0, cluster.nodeName(source), cluster.nodeName(target))).get()
+        // Wide: under continuous indexing, with every suite running at once, the move has taken 35 s on the in-memory
+        // Aspen system (a few seconds alone). The test checks the writes and the lock, not the speed
         cluster.client().admin().cluster().prepareHealth(Index).setWaitForNoRelocatingShards(true)
-          .setWaitForGreenStatus().setTimeout(TimeValue.timeValueSeconds(30)).get().isTimedOut shouldBe false
+          .setWaitForGreenStatus().setTimeout(TimeValue.timeValueSeconds(90)).get().isTimedOut shouldBe false
         info(s"the primary moved from ${cluster.nodeName(source)} to ${cluster.nodeName(target)} in " +
           s"${(System.nanoTime() - started) / 1000000} ms")
         writers.awaitMore(100)

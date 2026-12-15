@@ -24,7 +24,11 @@ import scala.util.Try
   * `AspenNrtReaderManager` on a second directory over the same index, as a replica on another node reads it
   */
 class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
-  private val fast = DirectoryOptions(leaseRenewInterval = 100.millis, leaseExpiry = 1500.millis,
+  /** Leases of 10 s: renewals run on the suite's serial execution context, with the in-memory Aspen system, and with
+    * every suite running at once they have stalled for over 3 s; a directory whose lease lapses fences its own writer
+    * (see "Test timing under load" in docs/Design.md)
+    */
+  private val fast = DirectoryOptions(leaseRenewInterval = 100.millis, leaseExpiry = 10.seconds,
     reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, holder = "primary-engine")
 
   private def open(index: AspenIndex): AspenDirectory = AspenDirectory.open(index, fast)(using executionContext)
@@ -195,7 +199,7 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
         engine.beforePublish = () => ()
         dirA.stopLeaseRenewal()
         b.setLockToken(fixture.primaryTerm.get) // an equal term: `b` takes the lock once the lease lapses
-        val deadline = System.nanoTime() + 10.seconds.toNanos
+        val deadline = System.nanoTime() + 30.seconds.toNanos
         def take(): Unit =
           try b.obtainLock(AspenDirectory.WriteLock): Unit
           catch
