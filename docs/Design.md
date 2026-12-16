@@ -141,6 +141,9 @@ local translog file, and copy-free replicas could not be built cleanly at all. C
 branch `lucene-on-aspen`, kept rebasable on upstream main, and designed as general extension points that follow
 OpenSearch's own architecture and contribution standards, so they can be proposed upstream as they are (`Todo.txt`
 item 1). The plugin builds against the branch's 3.11.0-SNAPSHOT jars, published to the local Maven repository.
+[OpenSearchForkDesign.md](OpenSearchForkDesign.md) is the reviewers' guide to these changes: why each was needed, the
+reasoning behind its less obvious choices and its trade-offs, with links to the fork's commits. Keep it current with
+this section.
 
 - **Translog provider (implemented):** `EnginePlugin.getTranslogProvider(IndexSettings)` returns a provider that creates
   a shard's `TranslogManager` (handed a persisted-sequence-number consumer), reads its last synced global checkpoint,

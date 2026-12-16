@@ -18,9 +18,10 @@ Aspen system:
 - hot and warm tiers.
 
 It runs on a [fork of OpenSearch](https://github.com/aspen-ddp/OpenSearch/tree/lucene-on-aspen) whose
-changes are written as general extension points, meant to be proposed upstream.
-[The design document](docs/Design.md) describes what is built, its settings, operational requirements and known
-limitations. Below, anything not built yet says so.
+changes are written as general extension points, meant to be proposed upstream;
+[the fork's design guide](docs/OpenSearchForkDesign.md) explains each of them, and why, for reviewers.
+[The design document for this plugin](docs/Design.md) describes what is built, its settings, operational 
+requirements and known limitations. Below, anything not built yet says so.
 
 ## Why this exists
 
@@ -252,8 +253,8 @@ source), throttling other recoveries there, and hot replicas show each refresh o
 - **Another system to run.** An Aspen system, reachable from every node that may host Aspen shards or be elected
   cluster manager, with host clocks kept in sync (leases assume clocks agree within 25 s).
 - **A fork of OpenSearch.** The plugin needs [the fork's](https://github.com/aspen-ddp/OpenSearch/tree/lucene-on-aspen)
-  extension points (below) and runs only on a distribution built from its `lucene-on-aspen` branch, 
-  until those changes are upstream. Every node of the cluster runs the plugin.
+  extension points (below, explained in [the fork's design guide](docs/OpenSearchForkDesign.md)) and runs only on a distribution
+  built from its `lucene-on-aspen` branch, until those changes are upstream. Every node of the cluster runs the plugin.
 - **Gaps.** Shrink, split and clone are refused for Aspen indices. Upgrading to this version needs a full-cluster
   restart. [Design.md](docs/Design.md) lists the remaining known limitations.
 
@@ -278,6 +279,9 @@ Four layers, each consumed by the one above it:
    - promotion and relocation on a shared index;
    - allocation rules that know no node holds the data;
    - a local size for stores whose data is remote.
+
+   [docs/OpenSearchForkDesign.md](docs/OpenSearchForkDesign.md) walks through each change for reviewers: the problem it solves, why it is
+   built that way, and its trade-offs, with links to the fork's commits.
 4. **This plugin.** It joins the layers:
    - the store plugin: an `AspenDirectory` per shard, Aspen index `opensearch/<index UUID>/<shard>`, over one Aspen
      client per node;
@@ -313,7 +317,8 @@ The life of a shard:
 - **Route B: copy-free shards.** Why this design was chosen over using Aspen as a blob store behind remote-backed
   storage, and a table mapping each OpenSearch mechanism onto its lucene-aspen counterpart.
 - **A different replication model.** This README's table below, explained in full for operators.
-- **OpenSearch fork.** Each extension point added to OpenSearch, and why.
+- **OpenSearch fork.** Each extension point added to OpenSearch, and why. The long form, for reviewers of the fork,
+  is [docs/OpenSearchForkDesign.md](docs/OpenSearchForkDesign.md).
 - **The translog.** `AspenTranslogManager`, durability, recovery and trimming.
 - **The store plugin.** Settings, the node's Aspen client, shard-to-index mapping, restarts, deletion, packaging,
   operational requirements.
