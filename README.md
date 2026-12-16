@@ -251,9 +251,9 @@ source), throttling other recoveries there, and hot replicas show each refresh o
   mistake, is on every replica at once. Protect data with Aspen's redundancy and OpenSearch snapshots.
 - **Another system to run.** An Aspen system, reachable from every node that may host Aspen shards or be elected
   cluster manager, with host clocks kept in sync (leases assume clocks agree within 25 s).
-- **A fork of OpenSearch.** The plugin needs the fork's extension points (below) and runs only on a distribution
-  built from its `lucene-on-aspen` branch, until those changes are upstream. Every node of the cluster runs the
-  plugin.
+- **A fork of OpenSearch.** The plugin needs [the fork's](https://github.com/aspen-ddp/OpenSearch/tree/lucene-on-aspen)
+  extension points (below) and runs only on a distribution built from its `lucene-on-aspen` branch, 
+  until those changes are upstream. Every node of the cluster runs the plugin.
 - **Gaps.** Shrink, split and clone are refused for Aspen indices. Upgrading to this version needs a full-cluster
   restart. [Design.md](docs/Design.md) lists the remaining known limitations.
 
