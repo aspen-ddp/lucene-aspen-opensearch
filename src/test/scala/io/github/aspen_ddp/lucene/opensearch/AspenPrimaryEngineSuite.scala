@@ -125,7 +125,9 @@ class AspenPrimaryEngineSuite extends AspenOpenSearchSuite:
       _ <- blockingly:
         val pool = new TestThreadPool("aspen-primary-engine")
         val a = open(index)
-        val b = open(index)
+        // The new engine deletes the files of the old primary's point as it opens. Only the grace keeps them for readers
+        // that open the point after that, and `fast` has none
+        val b = AspenDirectory.open(index, fast.copy(reclaimGrace = 60.seconds))(using executionContext)
         val c = open(index)
         val oldFixture = EngineFixture(a, pool, Translog.Durability.REQUEST)
         val newFixture = EngineFixture(b, pool, Translog.Durability.REQUEST)
