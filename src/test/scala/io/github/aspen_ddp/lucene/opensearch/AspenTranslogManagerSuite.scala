@@ -179,6 +179,25 @@ class AspenTranslogManagerSuite extends AspenOpenSearchSuite:
       engine.getPersistedLocalCheckpoint shouldBe 2
       failures shouldBe empty
 
+  atest("a write that asks for its sync once the translog is closed is acknowledged only when it is durable"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        // The write's batch is still open when the translog is closed
+        val provider = AspenTranslogProvider(LogOptions(linger = 2.seconds))
+        withEngine(dir, Translog.Durability.ASYNC, provider): (fixture, engine) =>
+          val manager = engine.translogManager()
+          val location = fixture.index(engine, "doc-0").getTranslogLocation
+          manager.close()
+          def stored = records(dir).collect { case OpRecord(op) => op.seqNo }
+          stored shouldBe empty
+          // Not AlreadyClosedException, on which IndexShard acknowledges the write at once
+          manager.ensureTranslogSynced(Stream.of(location)) shouldBe false
+          stored shouldBe Seq(0L)
+          manager.ensureTranslogSynced(Stream.of(location)) shouldBe false
+    yield res
+
   atest("a batch is added contiguously, each op at its own location, and syncs and persists as single adds do"):
     onEngine(provider = AspenTranslogProvider(LogOptions(maxRecordBytes = 4096))): (fixture, engine) =>
       val manager = engine.translogManager()

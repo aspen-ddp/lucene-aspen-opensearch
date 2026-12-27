@@ -393,7 +393,12 @@ Specified in `docs/superpowers/specs/2026-12-13-translog-provider-design.md`. In
     as in `InternalTranslogManager`, while a failed sync goes to `onFailure`.
   - *Failure.* A failed batch breaks the log; a sync that times out is treated alike. The cause becomes the tragic
     exception (`getTragicExceptionIfClosed`), thrown as is by the call that met it, and every later call throws
-    `AlreadyClosedException` with it as the cause, so the engine fails the shard. A failed sync is also reported to
+    `AlreadyClosedException` with it as the cause, so the engine fails the shard. `ensureTranslogSynced` is the
+    exception, as `IndexShard` takes `AlreadyClosedException` there for "everything was synced as the engine closed" and
+    acknowledges the write. A write can ask for its sync after the log broke under another call, or after the engine
+    closed the translog, and `close` syncs nothing here. So on a translog that has ended it decides by the write: it
+    waits for a batch still in flight, then returns `false` if the write is durable and fails with an `IOException` if
+    not (after a timeout the batch may still commit, as with any failed write). A failed sync is also reported to
     the engine's translog event listener. A failure while reporting durable records (the persisted-sequence-number
     consumer throwing) is tragic too, as those records would never be reported. A read that times out waiting for an
     op to become durable is tragic as well, for the same reason as a sync.

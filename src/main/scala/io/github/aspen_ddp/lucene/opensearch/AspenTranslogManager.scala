@@ -73,7 +73,8 @@ import scala.util.{Failure, Success, Try}
   *
   * '''Failure.''' A failed batch breaks the log, and a sync that times out is treated alike: the cause becomes the
   * tragic exception, thrown as is by the call that met it; every later call throws `AlreadyClosedException` with it as
-  * the cause, so the engine fails the shard. A failed or timed-out trim does not break the log, which keeps the
+  * the cause, so the engine fails the shard, but `ensureTranslogSynced` throws an `IOException` for a write that is not
+  * durable, so that it is not acknowledged. A failed or timed-out trim does not break the log, which keeps the
   * records, but fails the engine as in `InternalTranslogManager`: through the event listener from
   * `trimUnreferencedTranslogFiles` and `rollTranslogGeneration`, and thrown to the engine from
   * `trimUnreferencedReaders`.
@@ -230,28 +231,55 @@ final class AspenTranslogManager(directory: AspenDirectory, context: TranslogMan
 
   // --- syncing
 
+  /** As `InternalTranslogManager.ensureTranslogSynced`. On a translog that broke or was closed, what counts is whether
+    * the write is durable, never how the translog ended: `IndexShard` takes `AlreadyClosedException` for "everything
+    * was synced as it closed", and acknowledges the writes waiting, but `close` here syncs nothing. So a write gets no
+    * such exception: it waits for its batch if that is in flight, then succeeds if it is durable, or fails with an
+    * `IOException`
+    */
   override def ensureTranslogSynced(locations: Stream[Translog.Location]): Boolean =
     val target = locations.reduce((a, b) => if a.compareTo(b) >= 0 then a else b)
     if target.isEmpty then
       false
     else
       val p = TranslogRecords.position(target.get)
-      ensureOpen()
-      val synced = syncing("translog sync failed"):
-        val waitFor = state.synchronized:
-          loaded()
-          if syncedThrough.exists(s => Ordering[LogPosition].gt(s, p)) then
-            None
-          else
-            openSync match
-              case Some((q, _, f)) if Ordering[LogPosition].gt(q, p) => Some(f)
-              case _ => Some(enqueueSync(config.getGlobalCheckpointSupplier.getAsLong))
-        waitFor.foreach(f => await(f, s"syncing translog location $p"))
-        waitFor.isDefined
+      val synced =
+        try syncThrough(p)
+        catch
+          case e: AlreadyClosedException =>
+            awaitDurableAfterEnd(p, e)
+            false
       // Outside `syncing`, as in syncTranslog and InternalTranslogManager: the listener (which trims) runs without a
       // sync permit, and its failure reaches the caller without failing the engine
       if synced then listener.onAfterTranslogSync()
       synced
+
+  /** Returns once a durable global-checkpoint record follows `p`. True if this call synced */
+  private def syncThrough(p: LogPosition): Boolean =
+    ensureOpen()
+    syncing("translog sync failed"):
+      val waitFor = state.synchronized:
+        loaded()
+        if syncedThrough.exists(s => Ordering[LogPosition].gt(s, p)) then
+          None
+        else
+          openSync match
+            case Some((q, _, f)) if Ordering[LogPosition].gt(q, p) => Some(f)
+            case _ => Some(enqueueSync(config.getGlobalCheckpointSupplier.getAsLong))
+      waitFor.foreach(f => await(f, s"syncing translog location $p"))
+      waitFor.isDefined
+
+  /** Returns if the record at `p` is durable, though the translog has ended with `end`, else throws an `IOException`.
+    * Batches in flight when a translog is closed complete or fail on their own, so this waits for them first
+    */
+  private def awaitDurableAfterEnd(p: LogPosition, end: AlreadyClosedException): Unit =
+    def durable = state.synchronized(durableThrough.exists(Ordering[LogPosition].gteq(_, p)))
+    if !durable && tragic == null then
+      try Await.ready(state.synchronized(lastEnqueued), waitLimit)
+      catch case _: TimeoutException => ()
+    if !durable then
+      throw new IOException(s"The translog of $shardId ended before location $p was known to be durable",
+        Option(tragic).getOrElse(end))
 
   override def syncTranslog(): Unit =
     ensureOpen()

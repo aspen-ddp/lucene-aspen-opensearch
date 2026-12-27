@@ -12,8 +12,10 @@ import org.opensearch.index.translog.Translog
 import org.opensearch.index.translog.listener.TranslogEventListener
 import org.opensearch.threadpool.{TestThreadPool, ThreadPool}
 
+import java.io.IOException
 import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.stream.Stream
 import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -224,6 +226,33 @@ class AspenEngineCrashSuite extends AspenOpenSearchSuite:
         val e = intercept[AlreadyClosedException](call())
         e.getCause shouldBe tragic
     }
+
+  for closed <- List(false, true) do
+    val how = if closed then "was closed before its batch failed" else "broke before its sync was asked for"
+    atest(s"a write whose translog $how is not acknowledged"):
+      // ASYNC only so that the test asks for the syncs itself, at the worst moment
+      withTakeover(Translog.Durability.ASYNC) { (fixture, engine) =>
+        val location = fixture.index(engine, "doc-0").getTranslogLocation
+        engine.translogManager().ensureTranslogSynced(Stream.of(location))
+        location
+      } { (durable, old, fixture, engine) =>
+        val manager = old.engine.translogManager()
+        val lost = old.fixture.index(old.engine, "zombie").getTranslogLocation
+        if closed then
+          manager.close()
+        else
+          // The log breaks on its own: the fenced writer's batch fails with nobody waiting for it
+          val deadline = 10.seconds.fromNow
+          while Try(old.fixture.index(old.engine, "zombie-2")).isSuccess do
+            assert(deadline.hasTimeLeft(), "the old engine was not fenced")
+            Thread.sleep(20)
+        // Not AlreadyClosedException, on which IndexShard acknowledges the write
+        val failure = intercept[IOException](manager.ensureTranslogSynced(Stream.of(lost)))
+        assert(causes(failure).exists(_.isInstanceOf[WriterFenced]), s"not fenced: $failure")
+        found(engine, "zombie") shouldBe false
+        // What was durable before is acknowledged
+        manager.ensureTranslogSynced(Stream.of(durable)) shouldBe false
+      }
 
   /** An engine opening while the old writer still holds `write.lock`, as a promoted replica's does. Directory `b` waits
     * up to 10 s for the lock; its wrapper records the first wait's start, with the stack, so the old engine works on
